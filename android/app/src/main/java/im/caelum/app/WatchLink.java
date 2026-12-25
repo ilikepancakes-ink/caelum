@@ -360,7 +360,13 @@ public final class WatchLink {
     private static boolean looksLikeWatch(String name) {
         if (name == null) return false;
         String lower = name.toLowerCase(Locale.US);
-        return lower.contains("cmf") || lower.contains("watch");
+        // Earbuds share the CMF name (CMF Buds Pro 2) and are bonded
+        // too, so the brand alone never counts as a watch.
+        if (lower.contains("buds") || lower.contains("earbud")
+                || lower.contains("headphone")) {
+            return false;
+        }
+        return lower.contains("watch");
     }
 
     private static String safeName(BluetoothDevice device) {
@@ -412,23 +418,24 @@ public final class WatchLink {
             String wanted = address;
             if (wanted != null) {
                 try {
-                    return adapter.getRemoteDevice(wanted);
+                    BluetoothDevice kept = adapter.getRemoteDevice(wanted);
+                    // An address kept from before the earbud exclusion
+                    // may point at buds; choose anew then.
+                    String keptName = safeName(kept);
+                    if (keptName == null || looksLikeWatch(keptName)) {
+                        return kept;
+                    }
                 } catch (IllegalArgumentException ignored) {
                     // A kept address that is no address: choose anew.
                 }
             }
-            BluetoothDevice fallback = null;
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             if (bonded != null) {
                 for (BluetoothDevice device : bonded) {
-                    String name = safeName(device);
-                    if (name == null) continue;
-                    String lower = name.toLowerCase(Locale.US);
-                    if (lower.contains("cmf")) return device;
-                    if (lower.contains("watch") && fallback == null) fallback = device;
+                    if (looksLikeWatch(safeName(device))) return device;
                 }
             }
-            return fallback;
+            return null;
         } catch (SecurityException e) {
             setLink("missing-permission");
             return null;
