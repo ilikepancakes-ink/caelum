@@ -1612,9 +1612,11 @@ dependencies = [
  "caelum-call",
  "caelum-core",
  "caelum-image",
+ "caelum-watch",
  "chrono",
  "emojis",
  "fontconfig",
+ "getrandom 0.3.4",
  "gpui",
  "gpui-base",
  "gpui-icons",
@@ -1647,6 +1649,16 @@ dependencies = [
  "tempfile",
  "vp8-decoder",
  "yuv",
+]
+
+[[package]]
+name = "caelum-watch"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "hkdf 0.13.0",
+ "sha2 0.11.3",
+ "x25519-dalek",
 ]
 
 [[package]]

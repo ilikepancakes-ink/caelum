@@ -570,7 +570,11 @@ pub struct ChatState {
     emoji_prefs: EmojiPrefs,
     display: DisplayPrefs,
     pub calls: calls::Calls,
+    /// The Messages app on a CMF watch, where the platform has one (see
+    /// `watch.rs` and `docs/watch.md`).
+    pub(crate) watch: crate::watch::WatchSession,
     _pump: Task<()>,
+    pub(crate) _watch_pump: Option<Task<()>>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -672,7 +676,9 @@ impl ChatState {
             link_previews: HashMap::new(),
             emoji_prefs,
             calls: Default::default(),
+            watch: Default::default(),
             _pump: pump,
+            _watch_pump: None,
         };
         for stored in state.storage.load_accounts() {
             state.start(
@@ -905,7 +911,7 @@ impl ChatState {
         self.accounts.iter().find(|a| &a.id == id)
     }
 
-    fn account_mut(&mut self, id: &AccountId) -> Option<&mut Account> {
+    pub(crate) fn account_mut(&mut self, id: &AccountId) -> Option<&mut Account> {
         self.accounts.iter_mut().find(|a| &a.id == id)
     }
 
@@ -1091,6 +1097,9 @@ impl ChatState {
             self.room_form = None;
             self.directory = None;
             self.list_filter = ListFilter::All;
+            // The watch lists the active account's conversations, so it
+            // follows the switch.
+            self.watch_account_switched(cx);
             cx.notify();
         }
     }
@@ -1588,7 +1597,11 @@ impl ChatState {
         if let (Some(conversation), Some(account)) =
             (self.active_conversation.take(), self.active())
         {
-            account.send(ConversationCommand::CloseConversation(conversation));
+            // The watch may be reading this conversation while the phone
+            // is not; closing it at the backend would stop its updates.
+            if !self.watch.is_open(&account.id, &conversation) {
+                account.send(ConversationCommand::CloseConversation(conversation));
+            }
         }
         self.marked_read = None;
         self.previews.clear();
@@ -3014,6 +3027,7 @@ impl ChatState {
 
     fn remove_account(&mut self, id: &AccountId, cx: &mut Context<Self>) {
         self.forget_calls(id, cx);
+        self.watch_account_removed(id, cx);
         self.notified.retain(|(account, conversation, thread)| {
             if account == id {
                 cx.emit(ChatEvent::DismissNotification(

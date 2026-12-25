@@ -128,6 +128,15 @@ What both apps do is below. Their READMEs say what each does besides:
   there.
 - Adaptive layout: three panes on wide windows, a stacked list/chat view on
   phones and narrow windows. Light and dark follow the system.
+- A **Messages** app for a CMF by Nothing Watch Pro 3 (or Watch Pro 2 with
+  the FMC loader), the way iMessage works on an Apple Watch: conversations
+  with unread dots, a thread of bubbles, quick replies, tapback reactions
+  and dictation the phone does. On Android, **Account settings → Watch**
+  connects the watch and pairs it with a six-digit code both screens show;
+  what crosses Bluetooth is encrypted again inside the watch channel, and
+  message previews on the wrist are off until turned on. The design is in
+  [docs/watch.md](docs/watch.md). An iOS companion half of the same thing
+  is in `ios/`, for an iOS build that does not exist yet.
 
 ### Protocol compatibility
 
@@ -326,6 +335,24 @@ Anemo pushes through the gateway that `index.html` names in
 Vireo uses the same app server as on Android (see
 [its README](apps/vireo/README.md)).
 
+### Watch
+
+The Messages watch app is built in a copy inside the FMC apps workspace,
+where `cmf-wp2-app` and the packaging tools live:
+
+```sh
+cargo test --manifest-path watch/messages/Cargo.toml   # host tests, here
+scripts/build-watch.sh ~/src/fmctools-apps             # target/watch/messages.wp2app
+```
+
+The script copies `watch/messages` and `crates/caelum-watch` into that
+workspace, runs its tests and build, and brings the package back. Install
+it through FMC Companion onto a watch with the patched FMC firmware and
+App Loader, then connect the watch in **Account settings → Watch** in
+Anemo or Vireo on Android and pair from the watch app. The iOS companion
+in `ios/` is a Swift package; it needs a Mac with Xcode to build and test
+(see `ios/README.md`).
+
 ## Running
 
 - Data lives in the platform data directory, here for Anemo; Vireo's is named
@@ -378,8 +405,13 @@ crates/
   caelum-android/   what the Android libraries share (android_main)
   caelum-web/       what the pages share, with index.html and the service worker
   caelum-web-wake/  what the service workers run to read a pushed message
+  caelum-watch/     the C1 protocol between the phone and the watch app,
+                    shared by both, without std on the watch
 android/            Gradle project that packages both APKs
-docs/               compatibility lists and screenshots
+watch/messages/     the Messages app for a CMF watch (FMC)
+ios/                the iOS companion half: a Swift package, for an iOS
+                    build that does not exist yet
+docs/               compatibility lists, the watch design and screenshots
 patches/            crates patched for the apps; each has a README on why, and a
                     `.patch` with every change
 scripts/            builds, checks and live tests

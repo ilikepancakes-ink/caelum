@@ -21,6 +21,8 @@ mod qr;
 mod video;
 #[cfg(target_os = "android")]
 mod wake;
+#[cfg(target_os = "android")]
+mod watch;
 
 /// What an app's `JNI_OnLoad` returns: the version of JNI it needs.
 #[cfg(target_os = "android")]
@@ -629,6 +631,7 @@ mod android {
             pick_file: None,
             // The Keystore keeps the secrets.
             passphrase_changed: None,
+            watch: Some(crate::watch::hooks()),
         }
     }
 

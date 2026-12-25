@@ -1,0 +1,8 @@
+name = "Messages"
+summary = "Anemo and Vireo chats from your wrist: conversations, bubbles, quick replies, tapbacks, dictation via the phone."
+version = "0.1.0"
+author = "Vel"
+# Canvas UI (rect/text/show), not LVGL: the screens are bubbles, rows
+# and buttons drawn directly, which keeps the package small and the
+# layout exact on the round panel.
+custom_ui = "drawing"

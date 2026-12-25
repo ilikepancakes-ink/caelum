@@ -1,0 +1,26 @@
+[package]
+name = "caelum-watch"
+description = "The C1 wire protocol between Caelum and the Messages watch app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# The watch has no standard library, so nothing here needs one. The
+# phone turns this on for the helpers that hand back a Vec or a String.
+std = []
+
+# The same releases the rest of the workspace already builds, with no
+# default features: the watch has no allocator to spare and no random
+# source an app can call, so nothing may pull in alloc or getrandom.
+# Callers gather the entropy and pass it in (see pairing::Pairing).
+[dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+# static_secrets because a pairing key pair is used once and then kept
+# only as the long-term key it derives. No precomputed tables: they
+# cost flash on the watch, and pairing happens once, so the slower
+# multiplication is the right trade.
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }

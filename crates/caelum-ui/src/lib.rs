@@ -21,6 +21,7 @@ mod security;
 mod settings;
 mod state;
 mod theme;
+pub(crate) mod watch;
 mod widgets;
 pub mod zoom;
 
@@ -190,6 +191,9 @@ pub struct PlatformHooks {
     /// Takes part in calls. Without it, the user cannot call, and nobody
     /// who calls rings.
     pub calls: Option<Rc<dyn CallDevice>>,
+    /// Talks to the Messages app on a CMF watch (see `docs/watch.md`).
+    /// Without it, the settings have no Watch section.
+    pub watch: Option<WatchHooks>,
 }
 
 /// See [`PlatformHooks::calls`].
@@ -499,6 +503,142 @@ pub struct BackgroundState {
     /// So accounts go on sharing the user's live location, whether or not
     /// they stay connected.
     pub shares: bool,
+}
+
+/// See [`PlatformHooks::watch`]. The platform owns the Bluetooth link to
+/// the watch, the dictation and the long-term pairing key's storage; the
+/// session logic in `watch.rs` owns the protocol (`docs/watch.md`). The
+/// two meet in chunks: one C1 chunk per [`WatchHooks::send`] call, and
+/// one [`WatchTransportEvent::Chunk`] per chunk that arrives. Nothing
+/// here knows what a chunk means, so the platform never sees a message
+/// in the clear either: after pairing the chunks are ciphertext.
+///
+/// The choice is the device's, for all its accounts.
+#[derive(Clone)]
+pub struct WatchHooks {
+    /// How the link stands, for the settings. The platform fills in
+    /// everything but `pairing_code`, which the session logic adds: only
+    /// it knows the code, and it must not cross into the platform layer
+    /// where logs might keep it.
+    pub state: Arc<dyn Fn() -> WatchState>,
+    /// Turns the watch link on or off. Off means no Bluetooth connection
+    /// is held and nothing is sent; the pairing is kept either way.
+    pub set_enabled: Arc<dyn Fn(bool)>,
+    /// The user asked to connect a watch: choose the bonded CMF watch, or
+    /// scan, in whatever picker the platform has, then connect and
+    /// enable the link. How it went shows in [`Self::state`] and in
+    /// [`WatchTransportEvent::LinkState`] events. Pressing it also opens
+    /// pairing on the phone side, so a watch that is not paired yet can
+    /// pair while the settings show it.
+    pub connect: Arc<dyn Fn()>,
+    /// The user forgot the watch: drop the link and the chosen watch.
+    /// The session logic deletes the pairing key through
+    /// [`Self::persist_key`] and tells the watch first where it can.
+    pub forget: Arc<dyn Fn()>,
+    /// Chooses whether new messages show their text on the watch. Kept
+    /// by the platform, off until the user turns it on.
+    pub set_previews: Arc<dyn Fn(bool)>,
+    /// The user confirmed (`true`) or refused the six-digit pairing code
+    /// in the settings. The session logic has already kept or dropped
+    /// the pairing when this is called; the platform only needs to know
+    /// so its own state can follow.
+    pub confirm_pairing: Arc<dyn Fn(bool)>,
+    /// Starts dictating a reply with the phone's speech recogniser,
+    /// preferring a connected headset's microphone. What it hears comes
+    /// back as [`WatchTransportEvent::Dictation`] events. The draft is
+    /// shown on the watch and never sent by itself.
+    pub dictate: Arc<dyn Fn()>,
+    /// Stops dictating, keeping what was heard as the draft where the
+    /// recogniser gives one.
+    pub stop_dictate: Arc<dyn Fn()>,
+    /// Sends one C1 chunk (at most 128 bytes) to the watch app. Chunks
+    /// must go in the order they are given; one that cannot go because
+    /// the link is down is dropped, and the watch asks again.
+    pub send: Arc<dyn Fn(Vec<u8>)>,
+    /// The long-term pairing key, where one is kept, unsealed by the
+    /// platform (Android Keystore, iOS Keychain). Called when the watch
+    /// says hello and when the settings need to know whether a watch is
+    /// paired, so it should be cheap after the first call.
+    pub key: Arc<dyn Fn() -> Option<[u8; 32]>>,
+    /// Keeps the long-term pairing key sealed with the other secrets, or
+    /// deletes it with `None` (the watch was forgotten, or a pairing was
+    /// refused after all).
+    pub persist_key: Arc<dyn Fn(Option<[u8; 32]>)>,
+    /// What arrives from the watch and the platform: chunks, link
+    /// changes and dictation.
+    pub incoming: async_channel::Receiver<WatchTransportEvent>,
+}
+
+/// How the watch link stands, for the settings. See [`WatchHooks::state`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WatchState {
+    /// The user turned the watch link on.
+    pub enabled: bool,
+    pub link: WatchLink,
+    /// The chosen watch's name, where one is chosen.
+    pub watch_name: Option<String>,
+    /// A pairing is kept: the platform has a key for this watch.
+    pub paired: bool,
+    /// The six-digit code to compare with the watch's, while a pairing
+    /// waits for the user to confirm it. The session logic fills this
+    /// in; the platform leaves it `None`.
+    pub pairing_code: Option<String>,
+    /// New messages show their text on the watch.
+    pub previews: bool,
+    /// What last went wrong, in words for the user.
+    pub error: Option<String>,
+}
+
+/// The Bluetooth link to the watch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WatchLink {
+    /// Turned off, or no watch chosen yet.
+    #[default]
+    Off,
+    /// Looking for the watch, or connecting to it.
+    Searching,
+    /// Connected, and the Messages app on the watch answers.
+    Connected,
+    /// Connected to the watch, but its Messages app does not answer:
+    /// it is not installed, or not open. Nothing can be pushed to a
+    /// closed FMC app, so this is also what a sleeping watch looks like
+    /// until the app is opened.
+    NoWatchApp,
+}
+
+/// What the platform reports about the watch. See [`WatchHooks::incoming`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchTransportEvent {
+    /// One C1 chunk from the watch app, as it arrived.
+    Chunk(Vec<u8>),
+    /// The link changed. The settings follow it, and a link that goes
+    /// away ends the encrypted session: the watch says hello again when
+    /// it comes back, and a new session starts from there.
+    LinkState(WatchLink),
+    /// Dictation moved on. The text is what was heard so far, the draft
+    /// once there is one, or why it did not work.
+    Dictation { state: WatchDictation, text: String },
+}
+
+/// Where dictation stands. The words are the protocol's (`D` in
+/// `docs/watch.md`), so they cross to the watch as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchDictation {
+    Listening,
+    Draft,
+    Error,
+    Done,
+}
+
+impl WatchDictation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listening => "listening",
+            Self::Draft => "draft",
+            Self::Error => "error",
+            Self::Done => "done",
+        }
+    }
 }
 
 /// See [`PlatformHooks::running`]. The choices are the computer's, for all

@@ -13,6 +13,11 @@ use super::{
 
 impl ChatState {
     pub(crate) fn apply(&mut self, id: AccountId, event: BackendEvent, cx: &mut Context<Self>) {
+        // What the watch is told once this event is in: a fresh list, a
+        // fresh thread, or a new message. Noted here because the match
+        // below takes the event apart.
+        let watch = crate::watch::WatchUpdate::of(&event);
+        let watch_account = id.clone();
         let Some(account) = self.account_mut(&id) else {
             return;
         };
@@ -73,9 +78,10 @@ impl ChatState {
                 self.error = Some(message);
             }
             BackendEvent::LoggedOut => self.remove_account(&id, cx),
-            BackendEvent::Notify(notification) => self.notify(id, notification, cx),
+            BackendEvent::Notify(notification) => self.notify(id.clone(), notification, cx),
             BackendEvent::Done(text) => self.set_notice(text, cx),
         }
+        self.watch_after_event(&watch_account, watch, cx);
     }
 
     /// What happens in the messages of conversations and threads.

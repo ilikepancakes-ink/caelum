@@ -193,7 +193,15 @@ public class ConnectionService extends Service {
 
     @Override public void onDestroy() {
         if (instance == this) instance = null;
+        WatchCompanion.serviceStopped();
         super.onDestroy();
+    }
+
+    /** The watch link or dictation changed what the service uses. */
+    static void watchChanged() {
+        if (instance != null) {
+            instance.runInForeground(R.string.connected, R.string.connected_detail);
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -231,6 +239,7 @@ public class ConnectionService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         instance = this;
+        WatchCompanion.serviceStarted(this);
         if (MainActivity.current() != null || !goesOn(this)) return;
         runInForeground(R.string.connected, R.string.connected_detail);
         loadNative(this);
@@ -275,6 +284,18 @@ public class ConnectionService extends Service {
     private int uses(boolean inCall) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0;
         int uses = following ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0;
+        // The Bluetooth link to a CMF watch, while one is connected in
+        // settings; Android 14 and later check the permission for it.
+        if (WatchCompanion.enabled() && WatchCompanion.bluetoothAllowed()
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+        }
+        // Dictating a reply for the watch uses the microphone.
+        if (WatchCompanion.isDictating()
+                && Calls.allowed(Manifest.permission.RECORD_AUDIO)
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
         // Only for as long as the user lets it: Android checks that.
         if (inCall && CallScreen.isOn()) {
             uses |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;

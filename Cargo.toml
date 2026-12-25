@@ -25,6 +25,9 @@ caelum-desktop = { path = "crates/caelum-desktop" }
 caelum-android = { path = "crates/caelum-android" }
 caelum-web = { path = "crates/caelum-web" }
 caelum-web-wake = { path = "crates/caelum-web-wake" }
+# The watch protocol: no default features, so the watch app builds it
+# without std; the phone turns on its `std` helpers.
+caelum-watch = { path = "crates/caelum-watch", default-features = false }
 
 # UI. These pins must move together: gpui-mobile and gpui-base 1.0.0 both
 # require the official gpui =0.3.0. See README "Dependency pins".

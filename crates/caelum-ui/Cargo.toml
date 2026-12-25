@@ -12,6 +12,11 @@ gpui-icons = "=0.11.0"
 caelum-call.workspace = true
 caelum-core.workspace = true
 caelum-image.workspace = true
+# The watch protocol, shared with the watch app (docs/watch.md).
+caelum-watch = { workspace = true, features = ["std"] }
+# The pairing exchange and the session salt want the system's randomness,
+# as caelum-core's passphrase code does.
+getrandom = "0.3"
 anyhow.workspace = true
 async-channel.workspace = true
 log.workspace = true
@@ -30,6 +35,8 @@ web-time.workspace = true
 # Local time in the browser comes from JavaScript's Date.
 [target.'cfg(target_family = "wasm")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+# Randomness from the browser's crypto.getRandomValues.
+getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # Finds the desktop's monospace font (see theme::mono_font_family).

@@ -1,0 +1,43 @@
+# Messages, the FMC watch app for Caelum (Anemo/Vireo).
+#
+# This crate is deliberately not a member of the Caelum workspace:
+# it builds for the watch with the FMC apps toolchain, not with the
+# phone/desktop apps. The empty [workspace] table keeps `cargo test`
+# here from joining the Caelum workspace above it.
+#
+# Host tests (the pure logic in src/logic.rs) run in this checkout:
+#   cargo test --manifest-path watch/messages/Cargo.toml
+# They need only caelum-watch below; the device code in src/main.rs
+# is compiled out on the host.
+#
+# Building the .wp2app happens in a copy inside the FMC apps
+# workspace, where two paths change (see README.md, "Building"):
+#   * caelum-watch is copied alongside the app and its path adjusted;
+#   * cmf-wp2-app is added, from that workspace:
+#       [dependencies]
+#       cmf-wp2-app = { workspace = true }
+#     (and the empty [workspace] table and edition/license/version
+#     lines are dropped in favour of the workspace's, as every app
+#     there does). cmf-wp2-app is not declared here because its path
+#     only exists in that workspace, and a path dependency that does
+#     not exist breaks even host `cargo test` in this checkout.
+[package]
+name = "messages"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Messages on a CMF watch: Anemo and Vireo conversations from the wrist"
+
+[workspace]
+
+[dependencies]
+caelum-watch = { path = "../../crates/caelum-watch", default-features = false }
+
+[[bin]]
+name = "messages"
+bench = false
+# NOTE: no `test = false`: src/logic.rs has host unit tests and
+# `test = false` would make `cargo test` skip this crate.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wp2_sim)'] }

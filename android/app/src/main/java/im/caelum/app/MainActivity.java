@@ -125,6 +125,7 @@ public class MainActivity extends GpuiInputActivity {
         // super.onCreate loaded the library.
         Push.nativeLoaded = true;
         current = new WeakReference<>(this);
+        WatchCompanion.activityStarted();
         notificationOpened(getIntent());
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -161,6 +162,12 @@ public class MainActivity extends GpuiInputActivity {
         if (request == Whereabouts.PERMISSION_REQUEST) Whereabouts.answered(this);
         if (request == Whereabouts.CLOSED_REQUEST) Whereabouts.closedAnswered(this);
         if (request == Calls.PERMISSION_REQUEST) Calls.answered();
+        if (request == WatchCompanion.PERMISSION_REQUEST) WatchCompanion.answered();
+    }
+
+    @Override protected void onDestroy() {
+        WatchCompanion.activityStopped();
+        super.onDestroy();
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

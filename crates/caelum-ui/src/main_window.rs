@@ -98,6 +98,10 @@ fn start(storage: Storage, mut hooks: PlatformHooks, fullscreen: bool, cx: &mut 
     let chat = cx.new(|cx| ChatState::on_device(storage, can_scan_qr, follow, cx));
     let calls = hooks.calls.clone();
     chat.update(cx, |chat, _| chat.set_call_device(calls));
+    // The watch link lives with the chat state, not the window, so
+    // messages reach the watch while no window is open.
+    let watch = hooks.watch.clone();
+    chat.update(cx, |chat, cx| chat.set_watch_hooks(watch, cx));
     if let Some(Some(check)) = camera {
         chat.update(cx, |chat, cx| chat.follow_camera(check, cx));
     }

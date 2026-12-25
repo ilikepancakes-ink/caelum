@@ -23,7 +23,7 @@ use crate::motion::HoverFadeExt as _;
 use crate::state::{Account, ChatState, KeyFile, Linking};
 use crate::theme::{Palette, Type as _};
 use crate::widgets::{ButtonKind, button, icon_button, selectable, tag, text_field};
-use crate::{PlatformHooks, app_name};
+use crate::{PlatformHooks, WatchLink, WatchState, app_name};
 
 /// What the user is about to do with a file of message keys.
 #[derive(Clone, PartialEq)]
@@ -1986,6 +1986,190 @@ impl SettingsPanel {
             })
     }
 
+    /// The Messages app on a CMF watch: connecting it, pairing it, and
+    /// whether new messages show their text there. It goes for the
+    /// device rather than one account, like the sections around it.
+    fn render_watch(&self, state: WatchState, palette: &Palette, cx: &Context<Self>) -> gpui::Div {
+        let app = app_name();
+        let name = state.watch_name.as_deref().unwrap_or("your watch");
+        let standing = if !state.enabled {
+            if state.paired {
+                format!("{name} is paired, and the link is turned off.")
+            } else {
+                "No watch is connected.".to_owned()
+            }
+        } else {
+            match state.link {
+                WatchLink::Off => "No watch is connected.".to_owned(),
+                WatchLink::Searching => format!("Looking for {name}…"),
+                WatchLink::Connected => {
+                    if state.paired {
+                        format!(
+                            "Connected to {name}. Open Messages on the watch to read and answer."
+                        )
+                    } else {
+                        format!(
+                            "Connected to {name}. Open Messages on the watch and choose {app} \
+                             there to pair it."
+                        )
+                    }
+                }
+                WatchLink::NoWatchApp => format!(
+                    "Connected to {name}, but Messages does not answer there. Open it on the \
+                     watch; if it is not there, install it first."
+                ),
+            }
+        };
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().t_small().text_color(palette.muted_foreground).child(format!(
+                "Read and answer your {app} messages on a CMF watch, in its Messages app. The \
+                 phone keeps your accounts and sends the watch only what it shows, encrypted \
+                 again on the way, because the watch's own channel can be read by anyone in \
+                 Bluetooth range."
+            )))
+            .child(
+                div()
+                    .t_small()
+                    .text_color(palette.foreground)
+                    .child(standing),
+            );
+        if let Some(error) = &state.error {
+            column = column.child(
+                div()
+                    .t_small()
+                    .text_color(palette.destructive)
+                    .child(error.clone()),
+            );
+        }
+        // Pairing: both sides show the same six digits, and it is kept
+        // only when the user says they match here and on the watch.
+        if let Some(code) = &state.pairing_code {
+            column = column
+                .child(
+                    div()
+                        .t_small()
+                        .text_color(palette.foreground)
+                        .child("The watch shows a six-digit code. Pair only if it is this one:"),
+                )
+                .child(
+                    div()
+                        .t_title()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(code.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            "watch-codes-match",
+                            "Codes match",
+                            ButtonKind::Primary,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.chat
+                                    .update(cx, |chat, cx| chat.watch_confirm_pairing(true, cx));
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button(
+                            "watch-codes-differ",
+                            "They do not",
+                            ButtonKind::Outline,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.chat
+                                    .update(cx, |chat, cx| chat.watch_confirm_pairing(false, cx));
+                                cx.notify();
+                            }),
+                        )),
+                );
+        }
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        if state.link != WatchLink::Connected && state.pairing_code.is_none() {
+            buttons = buttons.child(button(
+                "watch-connect",
+                "Connect a watch",
+                ButtonKind::Primary,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.chat.update(cx, |chat, cx| chat.watch_connect(cx));
+                    cx.notify();
+                }),
+            ));
+        }
+        if state.paired || state.watch_name.is_some() {
+            let enabled = state.enabled;
+            buttons = buttons.child(button(
+                "watch-enabled",
+                if enabled { "Turn off" } else { "Turn on" },
+                ButtonKind::Outline,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.chat
+                        .update(cx, |chat, cx| chat.watch_set_enabled(!enabled, cx));
+                    cx.notify();
+                }),
+            ));
+            buttons = buttons.child(button(
+                "watch-forget",
+                "Forget watch",
+                ButtonKind::Outline,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.chat.update(cx, |chat, cx| chat.watch_forget(cx));
+                    cx.notify();
+                }),
+            ));
+        }
+        column = column.child(buttons);
+        // Previews are off until the user turns them on: with them off a
+        // new message still counts as unread on the watch, but its text
+        // is not sent until the thread is opened there.
+        let mut list = crate::widgets::radio_list();
+        for (value, label, meaning) in [
+            (
+                true,
+                "Show message previews on the watch",
+                "A new message shows who wrote and what they said",
+            ),
+            (
+                false,
+                "Do not show previews",
+                "The watch counts new messages, and shows their text only in the thread",
+            ),
+        ] {
+            let on = state.previews == value;
+            list = list.child(
+                crate::widgets::radio_row(
+                    gpui::ElementId::Name(format!("watch-previews-{value}").into()),
+                    label,
+                    meaning,
+                    on,
+                    palette,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !on {
+                        this.chat
+                            .update(cx, |chat, cx| chat.watch_set_previews(value, cx));
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        column
+            .child(list)
+            .child(div().t_meta().text_color(palette.muted_foreground).child(
+                "Goes for all your accounts on this device. Nothing X goes on doing its own \
+                 things next to this link.",
+            ))
+    }
+
     fn render_sessions(
         &self,
         account: &Account,
@@ -2416,6 +2600,10 @@ impl Render for SettingsPanel {
         if let Some(defaults) = &account.notify_defaults {
             let notifications = self.render_notifications(defaults, &palette, window, cx);
             sections.insert(1, ("Notifications", notifications));
+        }
+        if let Some(watch) = &self.hooks.watch {
+            let state = chat.watch_state(watch);
+            sections.insert(1, ("Watch", self.render_watch(state, &palette, cx)));
         }
         if let Some(state) = chat.background {
             sections.insert(
