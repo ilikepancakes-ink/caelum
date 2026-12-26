@@ -12,6 +12,7 @@ mod icons;
 mod images;
 pub mod ime;
 mod keys;
+mod layout;
 mod login;
 mod main_window;
 mod mention;
@@ -37,8 +38,10 @@ pub(crate) use main_window::set_runs_on;
 pub use main_window::{open_main_window, prepare_main_window, show_main_window};
 pub use state::ChatState;
 
-#[cfg(feature = "demo")]
+#[cfg(any(test, feature = "demo"))]
 pub mod demo;
+#[cfg(feature = "demo")]
+pub use layout::simulated::set_touch;
 
 /// Insets in logical pixels that content must avoid (status bar, notch,
 /// navigation bar).
@@ -99,8 +102,8 @@ pub trait Notifier {
     fn dismiss(&self, tag: &str, cx: &mut App);
 }
 
-/// GPUI handles Windows toasts and macOS Notification Center when the
-/// platform hooks supply no notifier.
+/// GPUI's own notifications, which have no pictures, for when the platform
+/// hooks supply no notifier.
 struct GpuiNotifier;
 
 impl Notifier for GpuiNotifier {

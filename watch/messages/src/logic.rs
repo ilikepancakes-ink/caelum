@@ -1177,6 +1177,31 @@ impl Outbox {
     }
 }
 
+
+// ---------------------------------------------------------------------
+// Screen signatures for the LVGL layer: a cheap FNV-1a hash of
+// everything a screen shows, so the device code can rebuild a page
+// only when what it would show has actually changed and otherwise
+// send dirty-property updates (progress, status, banner) alone.
+
+/// Fold `bytes` into a running FNV-1a hash. Start from
+/// `SIGNATURE_SEED`; equal inputs in equal order give equal hashes.
+pub const SIGNATURE_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub fn signature_fold(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // A separator, so ("ab", "c") and ("a", "bc") differ.
+    hash ^= 0xff;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+pub fn signature_u32(hash: u64, value: u32) -> u64 {
+    signature_fold(hash, &value.to_le_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1544,5 +1569,14 @@ mod tests {
         for tapback in TAPBACKS {
             assert!(!tapback_label(tapback.name).is_empty());
         }
+    }
+
+    #[test]
+    fn signature_is_stable_and_order_sensitive() {
+        let a = signature_fold(signature_fold(SIGNATURE_SEED, b"ab"), b"c");
+        let b = signature_fold(signature_fold(SIGNATURE_SEED, b"a"), b"bc");
+        assert_ne!(a, b);
+        assert_eq!(a, signature_fold(signature_fold(SIGNATURE_SEED, b"ab"), b"c"));
+        assert_ne!(signature_u32(SIGNATURE_SEED, 1), signature_u32(SIGNATURE_SEED, 2));
     }
 }

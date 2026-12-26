@@ -7,8 +7,8 @@
 //
 // Layout follows the app guide: pure logic in `mod logic` (host
 // tests), everything that touches `Api` in `mod device`, compiled
-// only for the watch (and the simulator). Canvas UI only:
-// rect/text/show.
+// only for the watch (and the simulator). Native LVGL widgets
+// through ABI 1.2, in the stock look; no canvas drawing.
 
 // wp2_sim: the same device code runs in the host simulator.
 #![cfg_attr(
@@ -26,37 +26,22 @@ fn main() {}
 #[cfg(any(target_os = "none", wp2_sim))]
 mod device {
     use crate::logic::{
-        centred_x, clamp_scroll, decode_blob, encode_blob, encode_confirm, encode_conv,
-        encode_hello, encode_pair, encode_reaction, encode_reply, encode_simple, flavour_index,
-        flavour_label, flavour_protocol, hit, layout_bubble, move_selection, parse_dictation,
-        parse_hello, parse_list, parse_new_message, parse_pair_answer, parse_pair_verdict,
-        parse_text, parse_thread, sanitize_into, sas_display, total_unread, widget_value,
-        wrap_lines, Conv, DictationState, Entropy, Flavour, Msg, Outbox, Screen, Stored, BLOB_CAP,
-        BUBBLE_COLS, DRAFT_CAP, ENTROPY_ACTIONS_NEEDED, HANDLE_CAP, LINE_H, LOGICAL_CAP, MAX_CONVS,
+        decode_blob, encode_blob, encode_confirm, encode_conv, encode_hello, encode_pair,
+        encode_reaction, encode_reply, encode_simple, flavour_index, flavour_label,
+        flavour_protocol, parse_dictation, parse_hello, parse_list, parse_new_message,
+        parse_pair_answer, parse_pair_verdict, parse_text, parse_thread, sanitize_into,
+        sas_display, total_unread, widget_value, Conv, DictationState, Entropy, Flavour, Msg,
+        Outbox, Screen, Stored, BLOB_CAP, DRAFT_CAP, HANDLE_CAP, LOGICAL_CAP, MAX_CONVS,
         MAX_MSGS, NAME_CAP, OUT_CAP, QUICK_REPLIES, TAPBACKS,
     };
-    use cmf_wp2_app::{
-        Api, BUTTON, CROWN, MESSAGE, MOTION, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP,
-    };
+    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, MESSAGE, MOTION, MSG_MAX, PAUSE, RESUME};
 
     cmf_wp2_app::entry!(main);
+    cmf_wp2_app::bitmaps!(); // bitmaps/*.png, generated src/bitmaps.gen.rs
     cmf_wp2_app::app_icon!(); // needs icon.svg next to Cargo.toml
     cmf_wp2_app::app_features!(cmf_wp2_app::WIDGET);
 
     const HZ: u16 = 31; // the stock motor PWM frequency
-    const BLACK: u16 = 0x0000;
-    const WHITE: u16 = 0xFFFF;
-    const DIM: u16 = 0x8C71;
-    const ACCENT: u16 = 0x2C7F; // iMessage-ish blue, RGB565
-    const ACCENT_DIM: u16 = 0x1B4D;
-    const GREY_BUBBLE: u16 = 0x39C7;
-    const ROW_BG: u16 = 0x2124;
-    const GREEN: u16 = 0x07E0;
-    const RED: u16 = 0xF800;
-    const AMBER: u16 = 0xFD20;
-
-    const VIEW_TOP: i16 = 76;
-    const VIEW_BOTTOM: i16 = 392;
 
     // Bounded stores live in statics, not on the 8 KiB stack: the
     // reassembler alone is ~8.2 KiB, the plaintext snapshot buffer
@@ -72,7 +57,6 @@ mod device {
     static mut PEND_LOGICAL: [u8; OUT_CAP] = [0; OUT_CAP];
     static mut DRAFT: [u8; DRAFT_CAP] = [0; DRAFT_CAP];
     static mut DRAFT_DISP: [u8; DRAFT_CAP] = [0; DRAFT_CAP];
-    static mut LINES: [(u16, u16); 32] = [(0, 0); 32];
     static mut LADDER: Option<caelum_watch::Ladder> = None;
 
     fn convs() -> &'static mut [Conv; MAX_CONVS] {
@@ -102,9 +86,6 @@ mod device {
     }
     fn draft_disp() -> &'static mut [u8; DRAFT_CAP] {
         unsafe { &mut *core::ptr::addr_of_mut!(DRAFT_DISP) }
-    }
-    fn lines_buf() -> &'static mut [(u16, u16); 32] {
-        unsafe { &mut *core::ptr::addr_of_mut!(LINES) }
     }
     fn ladder() -> &'static mut Option<caelum_watch::Ladder> {
         unsafe { &mut *core::ptr::addr_of_mut!(LADDER) }
@@ -136,8 +117,6 @@ mod device {
         // Conversation list
         conv_count: usize,
         list_loaded: bool,
-        list_sel: usize,
-        list_scroll: usize,
         // Open thread
         thread_handle: [u8; HANDLE_CAP],
         thread_handle_len: u8,
@@ -146,13 +125,10 @@ mod device {
         thread_group: bool,
         msg_count: usize,
         thread_loaded: bool,
-        scroll: i32,
         mark_read_pending: bool,
         loading_older: bool,
         last_older_req: u32,
         // Reply / tapback
-        reply_sel: usize,
-        reply_scroll: usize,
         tapback_handle: [u8; HANDLE_CAP],
         tapback_handle_len: u8,
         // Dictation draft (raw text in DRAFT, display copy in DRAFT_DISP)
@@ -186,9 +162,6 @@ mod device {
         pend_plain: bool,
         pend_active: bool,
         last_hello: u32,
-        // Touch / long-press
-        touch_down_at: Option<u32>,
-        touch_msg: Option<usize>,
         // Vibrate pattern, keep-screen, widget
         vib_stage: u8,
         vib_pulses_left: u8,
@@ -218,8 +191,6 @@ mod device {
                 suppress_pairing: false,
                 conv_count: 0,
                 list_loaded: false,
-                list_sel: 0,
-                list_scroll: 0,
                 thread_handle: [0; HANDLE_CAP],
                 thread_handle_len: 0,
                 thread_name: [0; NAME_CAP],
@@ -227,12 +198,9 @@ mod device {
                 thread_group: false,
                 msg_count: 0,
                 thread_loaded: false,
-                scroll: 0,
                 mark_read_pending: false,
                 loading_older: false,
                 last_older_req: 0,
-                reply_sel: 0,
-                reply_scroll: 0,
                 tapback_handle: [0; HANDLE_CAP],
                 tapback_handle_len: 0,
                 draft_len: 0,
@@ -262,8 +230,6 @@ mod device {
                 pend_plain: true,
                 pend_active: false,
                 last_hello: 0,
-                touch_down_at: None,
-                touch_msg: None,
                 vib_stage: 0,
                 vib_pulses_left: 0,
                 vib_deadline: None,
@@ -594,7 +560,6 @@ mod device {
             self.thread_group = group;
             self.msg_count = 0;
             self.thread_loaded = false;
-            self.scroll = i32::MAX / 2; // clamped to the bottom on draw
             self.mark_read_pending = true;
             self.loading_older = false;
             self.screen = Screen::Thread;
@@ -623,7 +588,6 @@ mod device {
                 self.send_logical(api, false, len);
             }
             self.screen = Screen::Thread;
-            self.scroll = i32::MAX / 2;
             self.dirty = true;
         }
 
@@ -780,9 +744,6 @@ mod device {
                 (true, b'L') => {
                     self.conv_count = parse_list(&plain_in()[..len], convs());
                     self.list_loaded = true;
-                    if self.list_sel >= self.conv_count {
-                        self.list_sel = self.conv_count.saturating_sub(1);
-                    }
                     self.dirty = true;
                 }
                 (true, b'T') => self.on_thread(api, len),
@@ -915,8 +876,6 @@ mod device {
 
         fn on_thread(&mut self, api: &Api, len: usize) {
             let was_loaded = self.thread_loaded;
-            let old_total = thread_total_height(self.msg_count, self.thread_group);
-            let from_bottom = old_total - self.scroll;
             let Some(head) = parse_thread(&plain_in()[..len], msgs()) else {
                 return;
             };
@@ -927,14 +886,7 @@ mod device {
             self.thread_name = head.name;
             self.thread_name_len = head.name_len;
             self.thread_loaded = true;
-            if self.loading_older && was_loaded {
-                // Keep the same messages under the eye: preserve the
-                // distance from the bottom.
-                let new_total = thread_total_height(self.msg_count, self.thread_group);
-                self.scroll = new_total - from_bottom;
-            } else if !was_loaded {
-                self.scroll = i32::MAX / 2;
-            }
+            let _ = was_loaded;
             self.loading_older = false;
             // The conversation is read now that its snapshot is here;
             // k goes out after the draw that shows it (see the loop).
@@ -1079,284 +1031,8 @@ mod device {
     }
 
     impl App {
-        // ---- input ----------------------------------------------------
-
         fn banner_active(&self, api: &Api) -> bool {
             self.banner_len > 0 && (self.banner_until.wrapping_sub(api.now()) as i32) > 0
-        }
-
-        fn on_touch_down(&mut self, api: &Api, x: i16, y: i16) {
-            // A new-message banner takes the tap first, wherever we are.
-            if self.banner_active(api) && self.session.is_some() && hit(x, y, 53, 34, 360, 64) {
-                let handle = self.banner_handle;
-                let handle_len = self.banner_handle_len as usize;
-                // Name/group from the list if we have it.
-                let mut name = [0u8; NAME_CAP];
-                let mut name_len = 0usize;
-                let mut group = false;
-                for conv in convs()[..self.conv_count].iter() {
-                    if conv.handle() == &handle[..handle_len] {
-                        name = conv.name;
-                        name_len = conv.name_len as usize;
-                        group = conv.group;
-                    }
-                }
-                if self.screen == Screen::Thread {
-                    self.send_simple(api, b'x');
-                }
-                self.open_thread(api, &handle[..handle_len], &name[..name_len], group);
-                return;
-            }
-            match self.screen {
-                Screen::Flavour => {
-                    for (i, flavour) in [Flavour::Anemo, Flavour::Vireo].iter().enumerate() {
-                        let ry = 110 + i as i16 * 100;
-                        if hit(x, y, 73, ry, 320, 84) {
-                            self.choose_flavour(api, *flavour);
-                            return;
-                        }
-                    }
-                    if self.flavour.is_some()
-                        && self.stored.keys[flavour_index(self.flavour.unwrap())].is_some()
-                        && hit(x, y, 123, 330, 220, 44)
-                    {
-                        self.forget_pairing(api);
-                    }
-                }
-                Screen::List => {
-                    if hit(x, y, 20, 30, 70, 44) {
-                        self.screen = Screen::Flavour;
-                        self.dirty = true;
-                        return;
-                    }
-                    if !self.list_loaded {
-                        return;
-                    }
-                    for row in 0..4usize {
-                        let ry = 84 + row as i16 * 66;
-                        if hit(x, y, 53, ry, 360, 60) {
-                            let idx = self.list_scroll + row;
-                            if idx < self.conv_count {
-                                self.list_sel = idx;
-                                let conv = convs()[idx];
-                                self.open_thread(
-                                    api,
-                                    conv.handle(),
-                                    &conv.name[..conv.name_len as usize],
-                                    conv.group,
-                                );
-                            }
-                            return;
-                        }
-                    }
-                }
-                Screen::Thread => {
-                    if hit(x, y, 20, 30, 70, 44) {
-                        self.close_thread(api);
-                        return;
-                    }
-                    if hit(x, y, 123, 400, 220, 48) {
-                        self.reply_sel = 0;
-                        self.reply_scroll = 0;
-                        self.screen = Screen::Reply;
-                        self.dirty = true;
-                        return;
-                    }
-                    // Otherwise this may be a long-press on a bubble:
-                    // remember where and on what; the loop opens the
-                    // tapback picker if the finger stays down.
-                    self.touch_down_at = Some(api.now());
-                    self.touch_msg = self.msg_at(y);
-                }
-                Screen::Reply => {
-                    if hit(x, y, 93, 84, 280, 52) {
-                        self.start_dictation(api);
-                        return;
-                    }
-                    if hit(x, y, 93, 144, 280, 44) {
-                        // React to the last message that is not ours.
-                        if let Some(msg) = (0..self.msg_count)
-                            .rev()
-                            .map(|i| msgs()[i])
-                            .find(|m| !m.own)
-                        {
-                            let handle = msg.handle();
-                            self.tapback_handle[..handle.len()].copy_from_slice(handle);
-                            self.tapback_handle_len = handle.len() as u8;
-                            self.screen = Screen::Tapback;
-                            self.dirty = true;
-                        } else {
-                            self.set_status(api, b"Nothing to react to", false, 3000);
-                        }
-                        return;
-                    }
-                    for row in 0..4usize {
-                        let ry = 200 + row as i16 * 48;
-                        if hit(x, y, 93, ry, 280, 42) {
-                            let idx = self.reply_scroll + row;
-                            if idx < QUICK_REPLIES.len() {
-                                self.send_reply(api, QUICK_REPLIES[idx].as_bytes());
-                            }
-                            return;
-                        }
-                    }
-                }
-                Screen::Tapback => {
-                    for (i, tapback) in TAPBACKS.iter().enumerate() {
-                        let ry = 92 + i as i16 * 50;
-                        if hit(x, y, 123, ry, 220, 44) {
-                            self.send_reaction(api, tapback.name);
-                            return;
-                        }
-                    }
-                }
-                Screen::Pairing => {
-                    if self.pair_stage == PairStage::Gathering {
-                        if hit(x, y, 123, 330, 220, 52) {
-                            if self.entropy.ready() {
-                                self.start_pairing(api);
-                            } else {
-                                self.entropy.tap(x, y, api.now());
-                                self.dirty = true;
-                            }
-                            return;
-                        }
-                        if hit(x, y, 153, 396, 160, 40) {
-                            self.leave_pairing(api);
-                            self.suppress_pairing = true;
-                            self.screen = Screen::Flavour;
-                            self.dirty = true;
-                            return;
-                        }
-                        // Every other tap is entropy.
-                        self.entropy.tap(x, y, api.now());
-                        self.dirty = true;
-                    }
-                }
-                Screen::Sas => {
-                    if self.pair_stage != PairStage::WaitingVerdict {
-                        if hit(x, y, 73, 300, 150, 56) {
-                            self.confirm_pairing(api);
-                        } else if hit(x, y, 243, 300, 150, 56) {
-                            self.refuse_pairing(api, b"Pairing refused");
-                        }
-                    }
-                }
-                Screen::Dictate => {
-                    if hit(x, y, 123, 320, 220, 52) {
-                        self.send_simple(api, b's');
-                        self.screen = Screen::Reply;
-                        self.dirty = true;
-                    }
-                }
-                Screen::Draft => {
-                    if hit(x, y, 63, 330, 150, 52) {
-                        let mut draft = [0u8; DRAFT_CAP];
-                        draft[..self.draft_len].copy_from_slice(&draft_buf()[..self.draft_len]);
-                        let draft_len = self.draft_len;
-                        self.send_reply(api, &draft[..draft_len]);
-                    } else if hit(x, y, 253, 330, 150, 52) {
-                        self.start_dictation(api);
-                    } else if hit(x, y, 153, 396, 160, 40) {
-                        self.draft_len = 0;
-                        self.screen = Screen::Reply;
-                        self.dirty = true;
-                    }
-                }
-            }
-        }
-
-        fn on_touch_up(&mut self) {
-            self.touch_down_at = None;
-            self.touch_msg = None;
-        }
-
-        /// Which message row is under screen y, for long-press.
-        fn msg_at(&self, y: i16) -> Option<usize> {
-            if !(VIEW_TOP..VIEW_BOTTOM).contains(&y) {
-                return None;
-            }
-            let mut row_y = VIEW_TOP - self.scroll as i16;
-            for i in 0..self.msg_count {
-                let (bubble, _) = bubble_for(i, self.msg_count, self.thread_group);
-                if y >= row_y && y < row_y + bubble.height {
-                    return Some(i);
-                }
-                row_y += bubble.height;
-            }
-            None
-        }
-
-        fn check_long_press(&mut self, api: &Api) {
-            let (Some(down_at), Some(index)) = (self.touch_down_at, self.touch_msg) else {
-                return;
-            };
-            if api.now().wrapping_sub(down_at) < 600 || self.screen != Screen::Thread {
-                return;
-            }
-            self.touch_down_at = None;
-            self.touch_msg = None;
-            if index < self.msg_count {
-                let msg = msgs()[index];
-                let handle = msg.handle();
-                self.tapback_handle[..handle.len()].copy_from_slice(handle);
-                self.tapback_handle_len = handle.len() as u8;
-                self.screen = Screen::Tapback;
-                self.start_vibrate(api, 1);
-                self.dirty = true;
-            }
-        }
-
-        fn on_crown(&mut self, api: &Api, delta: i16) {
-            match self.screen {
-                Screen::List => {
-                    if self.conv_count > 0 {
-                        self.list_sel = move_selection(self.list_sel, delta, self.conv_count);
-                        if self.list_sel < self.list_scroll {
-                            self.list_scroll = self.list_sel;
-                        } else if self.list_sel >= self.list_scroll + 4 {
-                            self.list_scroll = self.list_sel - 3;
-                        }
-                        self.dirty = true;
-                    }
-                }
-                Screen::Thread => {
-                    if delta < 0 && self.scroll <= 0 {
-                        // Crown up at the top: older messages, at
-                        // most once every three seconds.
-                        if api.now().wrapping_sub(self.last_older_req) >= 3000 && self.thread_loaded
-                        {
-                            self.last_older_req = api.now();
-                            self.loading_older = true;
-                            let handle = self.thread_handle;
-                            let handle_len = self.thread_handle_len as usize;
-                            self.send_conv(api, b'o', &handle[..handle_len]);
-                            self.set_status(api, b"Loading older...", false, 3000);
-                        }
-                        return;
-                    }
-                    self.scroll += delta as i32 * 48;
-                    let total = thread_total_height(self.msg_count, self.thread_group);
-                    self.scroll = clamp_scroll(self.scroll, total, (VIEW_BOTTOM - VIEW_TOP) as i32);
-                    self.dirty = true;
-                }
-                Screen::Reply => {
-                    self.reply_sel = move_selection(self.reply_sel, delta, QUICK_REPLIES.len());
-                    if self.reply_sel < self.reply_scroll {
-                        self.reply_scroll = self.reply_sel;
-                    } else if self.reply_sel >= self.reply_scroll + 4 {
-                        self.reply_scroll = self.reply_sel - 3;
-                    }
-                    self.dirty = true;
-                }
-                Screen::Pairing => {
-                    if self.pair_stage == PairStage::Gathering {
-                        self.entropy.crown(delta, api.now());
-                        self.dirty = true;
-                    }
-                }
-                _ => {}
-            }
         }
 
         /// BUTTON: back one screen, or exit at a root. Returns true
@@ -1395,189 +1071,11 @@ mod device {
         }
     }
 
-    // ---- drawing ------------------------------------------------------
 
-    fn text_c(api: &Api, y: i16, text: &str, colour: u16) {
-        let chars = crate::logic::char_count(text.as_bytes());
-        api.text(centred_x(chars), y, text, colour);
-    }
-
-    /// Cut a string to `chars` characters for a row, into `buf`.
-    fn trunc<'a>(text: &str, chars: usize, buf: &'a mut [u8; 96]) -> &'a str {
-        let mut end = text.len();
-        for (count, (at, _)) in text.char_indices().enumerate() {
-            if count == chars {
-                end = at;
-                break;
-            }
-        }
-        let n = end.min(buf.len());
-        buf[..n].copy_from_slice(&text.as_bytes()[..n]);
-        core::str::from_utf8(&buf[..n]).unwrap_or("")
-    }
-
-    fn button(api: &Api, x: i16, y: i16, w: i16, h: i16, label: &str, accent: bool) {
-        api.rect(
-            x,
-            y,
-            w as u16,
-            h as u16,
-            if accent { ACCENT_DIM } else { ROW_BG },
-        );
-        if accent {
-            api.rect(x, y, w as u16, 3, ACCENT);
-        }
-        let chars = crate::logic::char_count(label.as_bytes());
-        api.text(
-            x + (w - chars as i16 * 16) / 2,
-            y + (h - 16) / 2,
-            label,
-            WHITE,
-        );
-    }
-
-    fn header(api: &Api, title: &str, subtitle: &str) {
-        let mut buf = [0u8; 96];
-        text_c(api, 36, trunc(title, 24, &mut buf), WHITE);
-        if !subtitle.is_empty() {
-            let mut buf = [0u8; 96];
-            text_c(api, 58, trunc(subtitle, 26, &mut buf), DIM);
-        }
-    }
-
-    /// Layout for message `index`; also fills LINES with its wrapped
-    /// body lines and returns how many. Draw before calling again.
-    fn bubble_for(index: usize, count: usize, group: bool) -> (crate::logic::Bubble, usize) {
-        let msg = msgs()[index];
-        let body = msgs()[index].body().to_vec_small();
-        let line_count = wrap_lines(&body, BUBBLE_COLS, lines_buf());
-        let mut longest = 0usize;
-        for &(s, e) in &lines_buf()[..line_count] {
-            longest = longest.max(crate::logic::char_count(&body[s as usize..e as usize]));
-        }
-        let last_own = (0..count).rev().find(|&i| msgs()[i].own);
-        let meta = msg.time_len > 0
-            || msg.reactions_len > 0
-            || (msg.own && last_own == Some(index) && msg.state.label() != "");
-        let bubble = layout_bubble(msg.own, line_count, longest, group && !msg.own, meta);
-        (bubble, line_count)
-    }
-
-    fn thread_total_height(count: usize, group: bool) -> i32 {
-        let mut total = 0i32;
-        for i in 0..count {
-            total += bubble_for(i, count, group).0.height as i32;
-        }
-        total
-    }
-
-    fn draw_flavour(api: &Api, app: &App) {
-        header(api, "Messages", "which app on the phone?");
-        for (i, flavour) in [Flavour::Anemo, Flavour::Vireo].iter().enumerate() {
-            let ry = 110 + i as i16 * 100;
-            let selected = app.flavour == Some(*flavour);
-            api.rect(73, ry, 320, 84, ROW_BG);
-            if selected {
-                api.rect(73, ry, 320, 3, ACCENT);
-            }
-            text_c(api, ry + 12, flavour_label(*flavour), WHITE);
-            let paired = app.stored.keys[i].is_some();
-            let account_len = app.account_len[i] as usize;
-            let mut buf = [0u8; 96];
-            let line = if account_len > 0 {
-                trunc(
-                    core::str::from_utf8(&app.account[i][..account_len]).unwrap_or(""),
-                    24,
-                    &mut buf,
-                )
-            } else if paired {
-                "paired"
-            } else {
-                flavour_protocol(*flavour)
-            };
-            text_c(api, ry + 40, line, DIM);
-        }
-        if let Some(flavour) = app.flavour {
-            if app.stored.keys[flavour_index(flavour)].is_some() {
-                button(api, 123, 330, 220, 44, "Forget pairing", false);
-            }
-        }
-        text_c(api, 404, "tap an app to connect", DIM);
-    }
-
-    fn draw_list(api: &Api, app: &App) {
-        let flavour = app.flavour.unwrap_or(Flavour::Anemo);
-        let idx = flavour_index(flavour);
-        let account =
-            core::str::from_utf8(&app.account[idx][..app.account_len[idx] as usize]).unwrap_or("");
-        let app_name = core::str::from_utf8(&app.app_name[idx][..app.app_name_len[idx] as usize])
-            .unwrap_or("");
-        header(
-            api,
-            if app_name.is_empty() {
-                flavour_label(flavour)
-            } else {
-                app_name
-            },
-            account,
-        );
-        api.text(36, 36, "<", DIM);
-        if !app.hello_answered {
-            text_c(api, 180, "Connecting...", WHITE);
-            let joined = alloc_free_join(b"Open ", flavour_label(flavour).as_bytes(), b" on phone");
-            text_c(api, 212, core::str::from_utf8(&joined).unwrap_or(""), DIM);
-            return;
-        }
-        if !app.list_loaded {
-            text_c(api, 180, "Loading chats...", WHITE);
-            return;
-        }
-        if app.conv_count == 0 {
-            text_c(api, 180, "No conversations", WHITE);
-            return;
-        }
-        for row in 0..4usize {
-            let idx = app.list_scroll + row;
-            if idx >= app.conv_count {
-                break;
-            }
-            let conv = convs()[idx];
-            let ry = 84 + row as i16 * 66;
-            if idx == app.list_sel {
-                api.rect(53, ry, 360, 60, ROW_BG);
-            }
-            if conv.unread > 0 {
-                api.rect(64, ry + 22, 12, 12, ACCENT);
-            }
-            let mut buf = [0u8; 96];
-            api.text(88, ry + 6, trunc(conv.name(), 18, &mut buf), WHITE);
-            let mut buf = [0u8; 96];
-            api.text(88, ry + 32, trunc(conv.preview(), 20, &mut buf), DIM);
-            if conv.encrypted {
-                api.text(392, ry + 6, "*", GREEN);
-            }
-            if conv.unread > 0 {
-                let mut num = [0u8; 24];
-                let label = widget_value(Some(conv.unread), &mut num);
-                // "3 unread" -> just the number, right aligned.
-                let digits = label.split(' ').next().unwrap_or("");
-                let chars = digits.len() as i16;
-                api.text(408 - chars * 16, ry + 32, digits, ACCENT);
-            }
-            if conv.mentions > 0 {
-                api.text(392, ry + 32, "@", AMBER);
-            }
-        }
-        text_c(api, 404, "crown scroll - tap open", DIM);
-    }
-
-    /// Join three byte pieces into a small buffer, as &str. Avoids
-    /// formatting machinery for the few composed lines.
+    /// Join three byte pieces into a small buffer. Avoids formatting
+    /// machinery for the few composed lines.
     fn alloc_free_join(a: &[u8], b: &[u8], c: &[u8]) -> SmallVec {
-        let mut out = SmallVec {
-            buf: [0; 256],
-            len: 0,
-        };
+        let mut out = SmallVec { buf: [0; 256], len: 0 };
         for piece in [a, b, c] {
             let n = piece.len().min(256 - out.len);
             out.buf[out.len..out.len + n].copy_from_slice(&piece[..n]);
@@ -1586,268 +1084,1034 @@ mod device {
         out
     }
 
-    fn draw_thread(api: &Api, app: &mut App) {
-        let name = core::str::from_utf8(&app.thread_name[..app.thread_name_len as usize])
-            .unwrap_or("Chat")
-            .as_bytes()
-            .to_vec_small();
-        header(api, core::str::from_utf8(&name).unwrap_or("Chat"), "");
-        api.text(36, 36, "<", DIM);
-        if !app.thread_loaded {
-            text_c(api, 200, "Loading...", WHITE);
-        } else if app.msg_count == 0 {
-            text_c(api, 200, "No messages yet", DIM);
-        } else {
-            let total = thread_total_height(app.msg_count, app.thread_group);
-            app.scroll = clamp_scroll(app.scroll, total, (VIEW_BOTTOM - VIEW_TOP) as i32);
-            let last_own = (0..app.msg_count).rev().find(|&i| msgs()[i].own);
-            let mut row_y = VIEW_TOP - app.scroll as i16;
-            for i in 0..app.msg_count {
-                let (bubble, line_count) = bubble_for(i, app.msg_count, app.thread_group);
-                let msg = msgs()[i];
-                if row_y + bubble.height >= VIEW_TOP && row_y < VIEW_BOTTOM {
-                    if app.thread_group && !msg.own {
-                        let mut buf = [0u8; 96];
-                        api.text(bubble.x + 4, row_y, trunc(msg.sender(), 18, &mut buf), DIM);
-                    }
-                    let box_y = row_y + bubble.box_y;
-                    api.rect(
-                        bubble.x,
-                        box_y,
-                        bubble.width as u16,
-                        bubble.box_h as u16,
-                        if msg.own { ACCENT } else { GREY_BUBBLE },
-                    );
-                    let body = msg.body().to_vec_small();
-                    for (line, &(s, e)) in lines_buf()[..line_count].iter().enumerate() {
-                        let text =
-                            core::str::from_utf8(&body[s as usize..e as usize]).unwrap_or("?");
-                        api.text(bubble.x + 12, box_y + 6 + line as i16 * LINE_H, text, WHITE);
-                    }
-                    // Meta line: time, reactions, and the state of
-                    // the last own message.
-                    let mut meta = SmallVec {
-                        buf: [0; 256],
-                        len: 0,
-                    };
-                    let push = |meta: &mut SmallVec, piece: &[u8]| {
-                        if meta.len > 0 && !piece.is_empty() {
-                            meta.buf[meta.len] = b' ';
-                            meta.len += 1;
-                        }
-                        let n = piece.len().min(256 - meta.len);
-                        meta.buf[meta.len..meta.len + n].copy_from_slice(&piece[..n]);
-                        meta.len += n;
-                    };
-                    push(&mut meta, msg.time().as_bytes());
-                    push(&mut meta, msg.reactions().as_bytes());
-                    if msg.own && last_own == Some(i) {
-                        push(&mut meta, msg.state.label().as_bytes());
-                    }
-                    if meta.len > 0 {
-                        let mut meta_buf = [0u8; 96];
-                        let text =
-                            trunc(core::str::from_utf8(&meta).unwrap_or(""), 24, &mut meta_buf);
-                        let chars = crate::logic::char_count(text.as_bytes()) as i16;
-                        let x = if msg.own {
-                            bubble.x + bubble.width - chars * 16 - 4
-                        } else {
-                            bubble.x + 4
-                        };
-                        api.text(x, box_y + bubble.box_h + 2, text, DIM);
-                    }
-                }
-                row_y += bubble.height;
-            }
-        }
-        button(api, 123, 400, 220, 48, "Reply", true);
+    // ---- LVGL user interface ---------------------------------------
+    //
+    // Native widgets through ABI 1.2 (cmf_wp2_app::lv and ::stock),
+    // in the stock look ui-gallery shows: pill cards on pure black,
+    // the round scroll bar on scrollable pages, centred titles clear
+    // of the corners, and the user's watch-face accent colour for
+    // primary actions, own bubbles and unread marks.
+    //
+    // A page is rebuilt only when its signature changes (what the
+    // screen would show). Progress, entropy, status and the banner
+    // are dirty-property updates on objects that already exist, so
+    // the pairing ladder and tap gathering never rebuild a screen.
+
+    use cmf_wp2_app::lv::{
+        Align, Batch, Class, Ev, Flag, FlexAlign, Flow, LongMode, Lv, Obj, Prop, StockFont, ROOT,
+    };
+    use cmf_wp2_app::stock;
+
+    const SURFACE: i32 = 0x18C3; // #181818 in RGB565
+    const SURFACE_2: i32 = 0x2104; // #222222
+    const PRESSED_BG: i32 = 0x31A6; // a step lighter, for pressed pills
+    const GREY: i32 = stock::GREY;
+    const WHITE_I: i32 = stock::WHITE;
+    const AMBER_I: i32 = 0xFD20;
+    const RED_I: i32 = 0xF800;
+    const CARD_W: i32 = 418; // rows inside the circle, x 24..442
+    const EDGE_PAD: i32 = 64; // top/bottom scroll padding (point 7)
+    const FONT_TITLE: u8 = 0; // font32M, the system font
+    const FONT_SMALL: u8 = 1; // font24M
+    const FONT_BODY: u8 = 2; // font28M
+    const FONT_BIG: u8 = 3; // font48M, the pairing code
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Action {
+        None,
+        Flavour(u8),
+        Forget,
+        ToFlavour,
+        Conv(u8),
+        Reply,
+        Older,
+        Bubble(u8),
+        Dictate,
+        ReactLast,
+        Quick(u8),
+        Tapback(u8),
+        Pair,
+        NotNow,
+        Match,
+        No,
+        Stop,
+        Send,
+        Again,
+        Discard,
+        Banner,
+        PageTap,
     }
 
-    fn draw_reply(api: &Api, app: &App) {
-        header(api, "Reply", "");
-        button(api, 93, 84, 280, 52, "Dictate", true);
-        button(api, 93, 144, 280, 44, "React to last", false);
-        for row in 0..4usize {
-            let idx = app.reply_scroll + row;
-            if idx >= QUICK_REPLIES.len() {
-                break;
-            }
-            let ry = 200 + row as i16 * 48;
-            if idx == app.reply_sel {
-                api.rect(93, ry, 280, 42, ROW_BG);
-                api.rect(93, ry, 4, 42, ACCENT);
-            }
-            text_c(api, ry + 13, QUICK_REPLIES[idx], WHITE);
-        }
-        text_c(api, 404, "crown scroll - tap send", DIM);
+    struct Ui {
+        page: Obj,
+        actions: [(Obj, Action); 96],
+        action_count: usize,
+        built_screen: Option<Screen>,
+        built_sig: u64,
+        accent: i32,
+        // Overlay objects, recreated after each page so they stay on
+        // top; updated in place between rebuilds.
+        banner_card: Obj,
+        banner_label: Obj,
+        status_card: Obj,
+        status_label: Obj,
+        shown_banner: u64,
+        shown_status: u64,
+        // Pairing progress/entropy widgets on the current page.
+        progress_bar: Obj,
+        progress_label: Obj,
+        shown_progress: i32,
+        shown_entropy: u32,
     }
 
-    fn draw_tapback(api: &Api, _app: &App) {
-        header(api, "React", "");
-        for (i, tapback) in TAPBACKS.iter().enumerate() {
-            let ry = 92 + i as i16 * 50;
-            button(
-                api,
-                123,
-                ry,
-                220,
-                44,
-                crate::logic::tapback_label(tapback.name),
-                false,
-            );
+    impl Ui {
+        fn new(accent: i32) -> Ui {
+            Ui {
+                page: ROOT,
+                actions: [(ROOT, Action::None); 96],
+                action_count: 0,
+                built_screen: None,
+                built_sig: 0,
+                accent,
+                banner_card: ROOT,
+                banner_label: ROOT,
+                status_card: ROOT,
+                status_label: ROOT,
+                shown_banner: 0,
+                shown_status: 0,
+                progress_bar: ROOT,
+                progress_label: ROOT,
+                shown_progress: -1,
+                shown_entropy: u32::MAX,
+            }
+        }
+
+        fn bind(&mut self, obj: Obj, action: Action) {
+            if self.action_count < self.actions.len() {
+                self.actions[self.action_count] = (obj, action);
+                self.action_count += 1;
+            }
+        }
+
+        fn action_for(&self, obj: Obj) -> Action {
+            self.actions[..self.action_count]
+                .iter()
+                .find(|(o, _)| *o == obj)
+                .map(|(_, a)| *a)
+                .unwrap_or(Action::None)
         }
     }
 
-    fn draw_pairing(api: &Api, app: &App) {
-        let flavour = app.flavour.unwrap_or(Flavour::Anemo);
-        let title = alloc_free_join(b"Pair with ", flavour_label(flavour).as_bytes(), b"");
-        header(api, core::str::from_utf8(&title).unwrap_or("Pair"), "");
-        let lines: &[&str] = &[
-            "The watch has no random",
-            "source, so tap around and",
-            "turn the crown to make",
-            "the pairing key.",
-        ];
-        for (i, line) in lines.iter().enumerate() {
-            text_c(api, 110 + i as i16 * 24, line, DIM);
+    /// Submit when the batch is getting full, so no screen build can
+    /// pass the 2048-byte batch limit however many rows it has.
+    fn flush(b: &mut Batch, lv: &Lv) {
+        if b.bytes().len() > 1400 {
+            let _ = b.submit(lv);
         }
-        // Progress bar.
-        api.rect(83, 230, 300, 14, ROW_BG);
-        let filled = (app.entropy.progress_percent() * 300 / 100) as u16;
-        if filled > 0 {
-            api.rect(83, 230, filled, 14, ACCENT);
+    }
+
+    fn submit(b: &mut Batch, lv: &Lv) {
+        let _ = b.submit(lv);
+    }
+
+    /// Label text is capped at 128 bytes by the loader; cut on a
+    /// character boundary well inside that.
+    fn cut(text: &str) -> &str {
+        if text.len() <= 120 {
+            return text;
         }
-        let mut num = [0u8; 24];
-        let label = if app.entropy.ready() {
-            "ready to pair"
-        } else {
-            // "12 of 24 taps and turns", digits by hand.
-            let actions = app.entropy.actions.min(99);
-            let mut at = 0usize;
-            if actions >= 10 {
-                num[at] = b'0' + (actions / 10) as u8;
-                at += 1;
-            }
-            num[at] = b'0' + (actions % 10) as u8;
-            at += 1;
-            let tail = b" taps and turns";
-            num[at..at + tail.len()].copy_from_slice(tail);
-            at += tail.len();
-            core::str::from_utf8(&num[..at]).unwrap_or("")
+        let mut end = 120;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+
+    fn style_plain(b: &mut Batch, obj: Obj) {
+        for p in [
+            Prop::PadTop,
+            Prop::PadBottom,
+            Prop::PadLeft,
+            Prop::PadRight,
+            Prop::BorderWidth,
+        ] {
+            let _ = b.style(obj, p, 0, 0);
+        }
+        let _ = b.flags(obj, &[], &[Flag::Scrollable]);
+    }
+
+    fn label(
+        b: &mut Batch,
+        parent: Obj,
+        text: &str,
+        font: u8,
+        colour: i32,
+        width: i32,
+        centred: bool,
+    ) -> Obj {
+        let Ok(l) = b.create(Class::Label, parent) else {
+            return ROOT;
         };
-        text_c(api, 256, label, DIM);
-        let _ = ENTROPY_ACTIONS_NEEDED;
-        match app.pair_stage {
-            PairStage::Gathering => {
-                button(api, 123, 330, 220, 52, "Pair", app.entropy.ready());
-                button(api, 153, 396, 160, 40, "Not now", false);
-            }
-            PairStage::ComputingPublic | PairStage::ComputingShared => {
-                let (done, total) = ladder()
-                    .as_ref()
-                    .map(|running| running.progress())
-                    .unwrap_or((0, 1));
-                api.rect(83, 330, 300, 14, ROW_BG);
-                let filled = (done as u32 * 300 / total.max(1) as u32) as u16;
-                if filled > 0 {
-                    api.rect(83, 330, filled, 14, ACCENT);
-                }
-                text_c(api, 372, "making the key...", WHITE);
-            }
-            _ => {
-                text_c(api, 340, "waiting for phone...", WHITE);
-                text_c(api, 372, "open Watch settings there", DIM);
-            }
+        let _ = b.size(l, width, cmf_wp2_app::lv::CONTENT);
+        let _ = b.style(l, Prop::TextFont, 0, i32::from(font));
+        let _ = b.style(l, Prop::TextColor, 0, colour);
+        if centred {
+            let _ = b.style(l, Prop::TextAlign, 0, 2);
         }
+        let _ = b.long_mode(l, LongMode::Wrap);
+        let _ = b.text(l, cut(text));
+        let _ = b.flags(l, &[], &[Flag::Clickable, Flag::Scrollable]);
+        l
     }
 
-    fn draw_sas(api: &Api, app: &App) {
-        header(api, "Check the code", "");
-        text_c(api, 110, "Does the phone show", DIM);
-        text_c(api, 134, "this code?", DIM);
-        let mut code = [0u8; 7];
-        sas_display(&app.sas_code, &mut code);
-        // Spaced out so it reads at a glance: "0 1 2  3 4 5" is too
-        // wide; the grouped form is clear enough at 16 px cells.
-        text_c(
-            api,
-            190,
-            core::str::from_utf8(&code).unwrap_or("--- ---"),
-            WHITE,
-        );
-        api.rect(173, 222, 120, 3, ACCENT);
-        if app.pair_stage == PairStage::WaitingVerdict {
-            text_c(api, 280, "Confirm on the phone too", WHITE);
+    fn note(b: &mut Batch, parent: Obj, text: &str) {
+        label(b, parent, text, FONT_SMALL, GREY, 360, true);
+    }
+
+    fn title(b: &mut Batch, parent: Obj, text: &str, accent: i32) {
+        label(b, parent, text, FONT_TITLE, accent, 360, true);
+    }
+
+    /// A pill-shaped surface card. Clickable ones report clicks and
+    /// lighten while pressed, like the stock rows.
+    fn pill(b: &mut Batch, parent: Obj, height: i32, bg: i32, clickable: bool) -> Obj {
+        let Ok(card) = b.create(Class::Obj, parent) else {
+            return ROOT;
+        };
+        let _ = b.size(card, CARD_W, height);
+        style_plain(b, card);
+        let _ = b.style(card, Prop::BgColor, 0, bg);
+        let _ = b.style(card, Prop::BgOpa, 0, 255);
+        let _ = b.style(card, Prop::Radius, 0, (height / 2).min(44));
+        if clickable {
+            let _ = b.style(card, Prop::BgColor, stock::PRESSED, PRESSED_BG);
+            let _ = b.events(card, &[Ev::Clicked]);
         } else {
-            button(api, 73, 300, 150, 56, "Match", true);
-            button(api, 243, 300, 150, 56, "No", false);
+            let _ = b.flags(card, &[], &[Flag::Clickable]);
+        }
+        card
+    }
+
+    fn button(
+        ui: &mut Ui,
+        b: &mut Batch,
+        parent: Obj,
+        text: &str,
+        primary: bool,
+        action: Action,
+    ) -> Obj {
+        let bg = if primary { ui.accent } else { SURFACE };
+        let card = pill(b, parent, 88, bg, true);
+        let fg = if primary {
+            cmf_wp2_app::accent::on_accent(ui.accent as u16)
+        } else {
+            WHITE_I
+        };
+        let l = label(b, card, text, FONT_BODY, fg, 360, true);
+        let _ = b.align(l, Align::Center, 0, 0);
+        ui.bind(card, action);
+        card
+    }
+
+    /// A pre-rendered bitmap icon, centred in its card at `x`.
+    fn icon(b: &mut Batch, parent: Obj, bmp: &cmf_wp2_app::Bitmap, x: i16) {
+        if let Ok(img) = b.image(parent) {
+            let _ = b.set_image(img, bmp.px, bmp.w, bmp.h);
+            let _ = b.size(img, i32::from(bmp.w), i32::from(bmp.h));
+            let _ = b.align(img, Align::LeftMid, x, 0);
+            let _ = b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable]);
         }
     }
 
-    fn draw_dictate(api: &Api, _app: &App) {
-        header(api, "Dictate", "");
-        text_c(api, 170, "Listening on phone...", CYAN_TEXT);
-        text_c(api, 210, "speak now", DIM);
-        button(api, 123, 320, 220, 52, "Stop", true);
+    /// A scrollable page: stock page (round scroll bar, crown knob)
+    /// with the edge padding widened so first and last items can
+    /// scroll to the centre, on pure black.
+    fn scroll_page(b: &mut Batch) -> Obj {
+        let Ok((page, _bar)) = stock::page(b) else {
+            return ROOT;
+        };
+        let _ = b.style(page, Prop::BgColor, 0, stock::BLACK);
+        let _ = b.style(page, Prop::BgOpa, 0, 255);
+        let _ = b.style(page, Prop::PadTop, 0, EDGE_PAD);
+        let _ = b.style(page, Prop::PadBottom, 0, EDGE_PAD);
+        let _ = b.style(page, Prop::PadLeft, 0, 24);
+        let _ = b.style(page, Prop::PadRight, 0, 24);
+        let _ = b.style(page, Prop::PadRow, 0, 10);
+        page
     }
 
-    const CYAN_TEXT: u16 = 0x07FF;
-
-    fn draw_draft(api: &Api, app: &App) {
-        header(api, "Send this?", "");
-        let disp = draft_disp()[..app.draft_disp_len].to_vec_small();
-        let line_count = wrap_lines(&disp, 24, lines_buf());
-        for (i, &(s, e)) in lines_buf()[..line_count.min(9)].iter().enumerate() {
-            let text = core::str::from_utf8(&disp[s as usize..e as usize]).unwrap_or("?");
-            text_c(api, 100 + i as i16 * 24, text, WHITE);
-        }
-        button(api, 63, 330, 150, 52, "Send", true);
-        button(api, 253, 330, 150, 52, "Again", false);
-        button(api, 153, 396, 160, 40, "Discard", false);
+    /// A fixed page for screens that do not scroll. No scroll bar and
+    /// no knob, so the crown still sends events (pairing entropy).
+    fn fixed_page(b: &mut Batch) -> Obj {
+        let Ok(page) = b.create(Class::Obj, ROOT) else {
+            return ROOT;
+        };
+        let _ = b.size(page, 466, 466);
+        style_plain(b, page);
+        let _ = b.style(page, Prop::BgColor, 0, stock::BLACK);
+        let _ = b.style(page, Prop::BgOpa, 0, 255);
+        let _ = b.style(page, Prop::Radius, 0, 0);
+        let _ = b.style(page, Prop::PadTop, 0, EDGE_PAD);
+        let _ = b.style(page, Prop::PadLeft, 0, 24);
+        let _ = b.style(page, Prop::PadRight, 0, 24);
+        let _ = b.style(page, Prop::PadRow, 0, 10);
+        let _ = b.flex(
+            page,
+            Flow::Column,
+            FlexAlign::Start,
+            FlexAlign::Center,
+            FlexAlign::Start,
+        );
+        page
     }
 
-    fn draw(api: &Api, app: &mut App) {
-        api.rect(0, 0, api.width, api.height, BLACK);
-        match app.screen {
-            Screen::Flavour => draw_flavour(api, app),
-            Screen::List => draw_list(api, app),
-            Screen::Thread => draw_thread(api, app),
-            Screen::Reply => draw_reply(api, app),
-            Screen::Tapback => draw_tapback(api, app),
-            Screen::Pairing => draw_pairing(api, app),
-            Screen::Sas => draw_sas(api, app),
-            Screen::Dictate => draw_dictate(api, app),
-            Screen::Draft => draw_draft(api, app),
+    fn progress_widgets(ui: &mut Ui, b: &mut Batch, page: Obj) {
+        if let Ok(bar) = b.create(Class::Bar, page) {
+            let _ = b.size(bar, 300, 14);
+            let _ = b.range(bar, 0, 100);
+            let _ = b.value(bar, 0, false);
+            for (part, colour) in [(0, SURFACE_2), (stock::INDICATOR, ui.accent)] {
+                let _ = b.style(bar, Prop::BgColor, part, colour);
+                let _ = b.style(bar, Prop::BgOpa, part, 255);
+                let _ = b.style(bar, Prop::Radius, part, stock::CIRCLE);
+            }
+            let _ = b.flags(bar, &[], &[Flag::Clickable, Flag::Scrollable]);
+            ui.progress_bar = bar;
         }
-        // New-message banner over the top.
-        if app.banner_active(api) {
-            api.rect(53, 34, 360, 64, ACCENT_DIM);
-            api.rect(53, 34, 360, 3, ACCENT);
-            let banner = app.banner[..app.banner_len].to_vec_small();
-            let line_count = wrap_lines(&banner, 21, lines_buf());
-            for (i, &(s, e)) in lines_buf()[..line_count.min(2)].iter().enumerate() {
-                let text = core::str::from_utf8(&banner[s as usize..e as usize]).unwrap_or("?");
-                text_c(api, 48 + i as i16 * 22, text, WHITE);
+        ui.progress_label = label(b, page, "", FONT_SMALL, GREY, 360, true);
+        ui.shown_progress = -1;
+        ui.shown_entropy = u32::MAX;
+    }
+
+    fn build_screen(ui: &mut Ui, b: &mut Batch, lv: &Lv, app: &App) {
+        // The old page and overlays go first; the scroll bar goes
+        // with its page.
+        if ui.page != ROOT {
+            let _ = b.del(ui.page);
+        }
+        for obj in [ui.banner_card, ui.status_card] {
+            if obj != ROOT {
+                let _ = b.del(obj);
             }
         }
-        // Status line near the bottom.
-        if app.status_len > 0 && (app.status_until.wrapping_sub(api.now()) as i32) > 0 {
-            let status = app.status[..app.status_len].to_vec_small();
-            let line_count = wrap_lines(&status, 24, lines_buf());
-            let shown = line_count.min(2);
-            let y0 = 466 - 30 - shown as i16 * 22;
-            api.rect(53, y0 - 6, 360, (shown as i16 * 22 + 12) as u16, ROW_BG);
-            for (i, &(s, e)) in lines_buf()[..shown].iter().enumerate() {
-                let text = core::str::from_utf8(&status[s as usize..e as usize]).unwrap_or("?");
-                text_c(
-                    api,
-                    y0 + i as i16 * 22,
-                    text,
-                    if app.status_error { RED } else { WHITE },
+        ui.action_count = 0;
+        ui.progress_bar = ROOT;
+        ui.progress_label = ROOT;
+        ui.shown_banner = 0;
+        ui.shown_status = 0;
+        let accent = ui.accent;
+        let page = match app.screen {
+            Screen::List | Screen::Thread | Screen::Reply | Screen::Tapback => scroll_page(b),
+            _ => fixed_page(b),
+        };
+        ui.page = page;
+        match app.screen {
+            Screen::Flavour => {
+                title(b, page, "Messages", accent);
+                note(b, page, "which app on the phone?");
+                for (i, flavour) in [Flavour::Anemo, Flavour::Vireo].iter().enumerate() {
+                    let selected = app.flavour == Some(*flavour);
+                    let card = pill(b, page, 112, SURFACE, true);
+                    if selected {
+                        let _ = b.style(card, Prop::BgColor, 0, SURFACE_2);
+                    }
+                    // Letter circle in the accent, stock row style.
+                    if let Ok(circle) = b.create(Class::Obj, card) {
+                        let _ = b.size(circle, 72, 72);
+                        let _ = b.align(circle, Align::LeftMid, 20, 0);
+                        style_plain(b, circle);
+                        let _ = b.style(circle, Prop::BgColor, 0, accent);
+                        let _ = b.style(circle, Prop::BgOpa, 0, 255);
+                        let _ = b.style(circle, Prop::Radius, 0, stock::CIRCLE);
+                        let _ = b.flags(circle, &[], &[Flag::Clickable]);
+                        let letter = &flavour_label(*flavour)[..1];
+                        let l = label(
+                            b,
+                            circle,
+                            letter,
+                            FONT_TITLE,
+                            cmf_wp2_app::accent::on_accent(accent as u16),
+                            72,
+                            true,
+                        );
+                        let _ = b.align(l, Align::Center, 0, 0);
+                    }
+                    let name = label(b, card, flavour_label(*flavour), FONT_TITLE, WHITE_I, 280, false);
+                    let _ = b.align(name, Align::LeftMid, 116, -22);
+                    let account_len = app.account_len[i] as usize;
+                    let detail = if account_len > 0 {
+                        core::str::from_utf8(&app.account[i][..account_len]).unwrap_or("")
+                    } else if app.stored.keys[i].is_some() {
+                        "paired"
+                    } else {
+                        flavour_protocol(*flavour)
+                    };
+                    let d = label(b, card, detail, FONT_SMALL, GREY, 280, false);
+                    let _ = b.align(d, Align::LeftMid, 116, 24);
+                    ui.bind(card, Action::Flavour(i as u8));
+                    flush(b, lv);
+                }
+                if let Some(flavour) = app.flavour {
+                    if app.stored.keys[flavour_index(flavour)].is_some() {
+                        button(ui, b, page, "Forget pairing", false, Action::Forget);
+                    }
+                }
+                note(b, page, "tap an app to connect");
+            }
+            Screen::List => {
+                let flavour = app.flavour.unwrap_or(Flavour::Anemo);
+                let idx = flavour_index(flavour);
+                let account =
+                    core::str::from_utf8(&app.account[idx][..app.account_len[idx] as usize])
+                        .unwrap_or("");
+                let app_name =
+                    core::str::from_utf8(&app.app_name[idx][..app.app_name_len[idx] as usize])
+                        .unwrap_or("");
+                title(
+                    b,
+                    page,
+                    if app_name.is_empty() {
+                        flavour_label(flavour)
+                    } else {
+                        app_name
+                    },
+                    accent,
+                );
+                if !account.is_empty() {
+                    note(b, page, account);
+                }
+                button(ui, b, page, "Apps", false, Action::ToFlavour);
+                if !app.hello_answered {
+                    note(b, page, "Connecting...");
+                    let joined =
+                        alloc_free_join(b"Open ", flavour_label(flavour).as_bytes(), b" on phone");
+                    note(b, page, core::str::from_utf8(&joined).unwrap_or(""));
+                } else if !app.list_loaded {
+                    note(b, page, "Loading chats...");
+                } else if app.conv_count == 0 {
+                    note(b, page, "No conversations");
+                } else {
+                    // At most eight image objects may live at once, so
+                    // only the first encrypted rows get the lock
+                    // bitmap; the rest keep the old marker.
+                    let mut locks = 0usize;
+                    for i in 0..app.conv_count {
+                        let conv = convs()[i];
+                        let card = pill(b, page, 104, SURFACE, true);
+                        let name =
+                            label(b, card, conv.name(), FONT_TITLE, WHITE_I, 300, false);
+                        let _ = b.long_mode(name, LongMode::Dot);
+                        let _ = b.align(name, Align::LeftMid, 36, -22);
+                        let preview =
+                            label(b, card, conv.preview(), FONT_SMALL, GREY, 300, false);
+                        let _ = b.long_mode(preview, LongMode::Dot);
+                        let _ = b.align(preview, Align::LeftMid, 36, 26);
+                        if conv.unread > 0 || conv.mentions > 0 {
+                            // One label for both marks: thirty rows
+                            // of separate dots, counts and mentions
+                            // would pass the 192-object budget.
+                            let mut num = [0u8; 24];
+                            let text = widget_value(Some(conv.unread), &mut num);
+                            let digits = text.split(' ').next().unwrap_or("");
+                            let mut mark = [0u8; 16];
+                            let mut at = 0usize;
+                            if conv.mentions > 0 {
+                                mark[at] = b'@';
+                                at += 1;
+                            }
+                            if conv.unread > 0 {
+                                let n = digits.len().min(mark.len() - at);
+                                mark[at..at + n].copy_from_slice(&digits.as_bytes()[..n]);
+                                at += n;
+                            }
+                            let colour = if conv.mentions > 0 { AMBER_I } else { accent };
+                            let count = label(
+                                b,
+                                card,
+                                core::str::from_utf8(&mark[..at]).unwrap_or(""),
+                                FONT_SMALL,
+                                colour,
+                                70,
+                                false,
+                            );
+                            let _ = b.align(count, Align::RightMid, -28, 26);
+                        }
+                        if conv.encrypted {
+                            if locks < 6 {
+                                locks += 1;
+                                if let Ok(img) = b.image(card) {
+                                    let _ = b.set_image(
+                                        img,
+                                        bitmaps::LOCK.px,
+                                        bitmaps::LOCK.w,
+                                        bitmaps::LOCK.h,
+                                    );
+                                    let _ = b.size(img, 40, 40);
+                                    let _ = b.align(img, Align::RightMid, -24, -22);
+                                    let _ =
+                                        b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable]);
+                                }
+                            } else {
+                                let star = label(b, card, "*", FONT_SMALL, accent, 30, false);
+                                let _ = b.align(star, Align::RightMid, -28, -22);
+                            }
+                        }
+                        ui.bind(card, Action::Conv(i as u8));
+                        flush(b, lv);
+                    }
+                }
+            }
+            Screen::Thread => {
+                let name =
+                    core::str::from_utf8(&app.thread_name[..app.thread_name_len as usize])
+                        .unwrap_or("Chat");
+                title(b, page, name, accent);
+                let reply = button(ui, b, page, "Reply", true, Action::Reply);
+                icon(b, reply, &bitmaps::REPLY, 36);
+                if !app.thread_loaded {
+                    note(b, page, "Loading...");
+                } else if app.msg_count == 0 {
+                    note(b, page, "No messages yet");
+                } else {
+                    // Newest first: LVGL gives no scroll-to-bottom
+                    // record, so the latest message sits at the top
+                    // under Reply and older ones scroll below it.
+                    let last_own = (0..app.msg_count).rev().find(|&i| msgs()[i].own);
+                    for i in (0..app.msg_count).rev() {
+                        let msg = msgs()[i];
+                        if app.thread_group && !msg.own {
+                            let sender =
+                                label(b, page, msg.sender(), FONT_SMALL, GREY, 360, false);
+                            let _ = b.long_mode(sender, LongMode::Dot);
+                        }
+                        // A full-width row aligns the bubble left or
+                        // right; the bubble itself is a pill card.
+                        let Ok(row) = b.create(Class::Obj, page) else {
+                            continue;
+                        };
+                        let _ = b.size(row, CARD_W, cmf_wp2_app::lv::CONTENT);
+                        style_plain(b, row);
+                        let _ = b.style(row, Prop::BgOpa, 0, 0);
+                        let _ = b.flags(row, &[], &[Flag::Clickable]);
+                        let _ = b.flex(
+                            row,
+                            Flow::Row,
+                            if msg.own {
+                                FlexAlign::End
+                            } else {
+                                FlexAlign::Start
+                            },
+                            FlexAlign::Start,
+                            FlexAlign::Start,
+                        );
+                        let bubble = pill(
+                            b,
+                            row,
+                            64,
+                            if msg.own { accent } else { SURFACE_2 },
+                            false,
+                        );
+                        let _ = b.size(bubble, 330, cmf_wp2_app::lv::CONTENT);
+                        let _ = b.style(bubble, Prop::Radius, 0, 32);
+                        for (prop, value) in [
+                            (Prop::PadLeft, 22),
+                            (Prop::PadRight, 22),
+                            (Prop::PadTop, 14),
+                            (Prop::PadBottom, 14),
+                        ] {
+                            let _ = b.style(bubble, prop, 0, value);
+                        }
+                        let _ = b.events(bubble, &[Ev::LongPressed]);
+                        let fg = if msg.own {
+                            cmf_wp2_app::accent::on_accent(accent as u16)
+                        } else {
+                            WHITE_I
+                        };
+                        let body = msg.body().to_vec_small();
+                        label(
+                            b,
+                            bubble,
+                            core::str::from_utf8(&body).unwrap_or("?"),
+                            FONT_BODY,
+                            fg,
+                            286,
+                            false,
+                        );
+                        ui.bind(bubble, Action::Bubble(i as u8));
+                        // Meta line: time, reactions, state of the
+                        // last own message.
+                        let mut meta = SmallVec { buf: [0; 256], len: 0 };
+                        let mut push = |piece: &[u8]| {
+                            if meta.len > 0 && !piece.is_empty() {
+                                meta.buf[meta.len] = b' ';
+                                meta.len += 1;
+                            }
+                            let n = piece.len().min(256 - meta.len);
+                            meta.buf[meta.len..meta.len + n].copy_from_slice(&piece[..n]);
+                            meta.len += n;
+                        };
+                        push(msg.time().as_bytes());
+                        push(msg.reactions().as_bytes());
+                        if msg.own && last_own == Some(i) {
+                            push(msg.state.label().as_bytes());
+                        }
+                        if meta.len > 0 {
+                            let text = core::str::from_utf8(&meta).unwrap_or("");
+                            label(b, page, text, FONT_SMALL, GREY, 360, msg.own);
+                        }
+                        flush(b, lv);
+                    }
+                    button(ui, b, page, "Load older", false, Action::Older);
+                }
+            }
+            Screen::Reply => {
+                title(b, page, "Reply", accent);
+                let dictate = button(ui, b, page, "Dictate", true, Action::Dictate);
+                icon(b, dictate, &bitmaps::MIC, 36);
+                button(ui, b, page, "React to last", false, Action::ReactLast);
+                for (i, text) in QUICK_REPLIES.iter().enumerate() {
+                    button(ui, b, page, text, false, Action::Quick(i as u8));
+                    flush(b, lv);
+                }
+            }
+            Screen::Tapback => {
+                title(b, page, "React", accent);
+                for (i, tapback) in TAPBACKS.iter().enumerate() {
+                    button(
+                        ui,
+                        b,
+                        page,
+                        crate::logic::tapback_label(tapback.name),
+                        false,
+                        Action::Tapback(i as u8),
+                    );
+                }
+            }
+            Screen::Pairing => {
+                // Every tap on the page is entropy, as before.
+                let _ = b.flags(page, &[Flag::Clickable], &[]);
+                let _ = b.events(page, &[Ev::Clicked]);
+                ui.bind(page, Action::PageTap);
+                let flavour = app.flavour.unwrap_or(Flavour::Anemo);
+                let heading =
+                    alloc_free_join(b"Pair with ", flavour_label(flavour).as_bytes(), b"");
+                title(b, page, core::str::from_utf8(&heading).unwrap_or("Pair"), accent);
+                note(
+                    b,
+                    page,
+                    "The watch has no random source, so tap around and turn the crown to make the pairing key.",
+                );
+                progress_widgets(ui, b, page);
+                match app.pair_stage {
+                    PairStage::Gathering => {
+                        button(ui, b, page, "Pair", app.entropy.ready(), Action::Pair);
+                        button(ui, b, page, "Not now", false, Action::NotNow);
+                    }
+                    PairStage::ComputingPublic | PairStage::ComputingShared => {
+                        note(b, page, "making the key...");
+                    }
+                    _ => {
+                        note(b, page, "waiting for phone...");
+                        note(b, page, "open Watch settings there");
+                    }
+                }
+            }
+            Screen::Sas => {
+                title(b, page, "Check the code", accent);
+                note(b, page, "Does the phone show this code?");
+                let mut code = [0u8; 7];
+                sas_display(&app.sas_code, &mut code);
+                label(
+                    b,
+                    page,
+                    core::str::from_utf8(&code).unwrap_or("--- ---"),
+                    FONT_BIG,
+                    WHITE_I,
+                    360,
+                    true,
+                );
+                if app.pair_stage == PairStage::WaitingVerdict {
+                    note(b, page, "Confirm on the phone too");
+                } else {
+                    button(ui, b, page, "Match", true, Action::Match);
+                    button(ui, b, page, "No", false, Action::No);
+                }
+            }
+            Screen::Dictate => {
+                title(b, page, "Dictate", accent);
+                if let Ok(img) = b.image(page) {
+                    let _ = b.set_image(img, bitmaps::MIC.px, bitmaps::MIC.w, bitmaps::MIC.h);
+                    let _ = b.size(img, 40, 40);
+                    let _ = b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable]);
+                }
+                note(b, page, "Listening on phone...");
+                note(b, page, "speak now");
+                button(ui, b, page, "Stop", true, Action::Stop);
+            }
+            Screen::Draft => {
+                title(b, page, "Send this?", accent);
+                let card = pill(b, page, 64, SURFACE, false);
+                let _ = b.size(card, CARD_W, cmf_wp2_app::lv::CONTENT);
+                for (prop, value) in [
+                    (Prop::PadLeft, 28),
+                    (Prop::PadRight, 28),
+                    (Prop::PadTop, 20),
+                    (Prop::PadBottom, 20),
+                ] {
+                    let _ = b.style(card, prop, 0, value);
+                }
+                let disp = draft_disp()[..app.draft_disp_len].to_vec_small();
+                label(
+                    b,
+                    card,
+                    core::str::from_utf8(&disp).unwrap_or(""),
+                    FONT_BODY,
+                    WHITE_I,
+                    362,
+                    false,
+                );
+                button(ui, b, page, "Send", true, Action::Send);
+                button(ui, b, page, "Again", false, Action::Again);
+                button(ui, b, page, "Discard", false, Action::Discard);
+            }
+        }
+        // Overlays last, so they draw over the page.
+        ui.banner_card = pill(b, ROOT, 88, SURFACE_2, true);
+        let _ = b.size(ui.banner_card, 360, 88);
+        let _ = b.align(ui.banner_card, Align::TopMid, 0, EDGE_PAD as i16);
+        ui.banner_label = label(b, ui.banner_card, "", FONT_SMALL, WHITE_I, 316, true);
+        let _ = b.align(ui.banner_label, Align::Center, 0, 0);
+        let _ = b.flags(ui.banner_card, &[Flag::Hidden], &[]);
+        ui.bind(ui.banner_card, Action::Banner);
+        ui.status_card = pill(b, ROOT, 76, SURFACE, false);
+        let _ = b.size(ui.status_card, 360, 76);
+        let _ = b.align(ui.status_card, Align::BottomMid, 0, -(EDGE_PAD as i16));
+        ui.status_label = label(b, ui.status_card, "", FONT_SMALL, WHITE_I, 316, true);
+        let _ = b.align(ui.status_label, Align::Center, 0, 0);
+        let _ = b.flags(ui.status_card, &[Flag::Hidden], &[]);
+        submit(b, lv);
+        ui.built_screen = Some(app.screen);
+    }
+
+    /// What the current screen would show, hashed. Entropy taps,
+    /// ladder progress, status and banner are excluded: those update
+    /// in place and must not rebuild the page.
+    fn screen_signature(app: &App, accent: i32) -> u64 {
+        use crate::logic::{signature_fold, signature_u32, SIGNATURE_SEED};
+        let mut sig = signature_u32(SIGNATURE_SEED, app.screen as u32);
+        sig = signature_u32(sig, accent as u32);
+        match app.screen {
+            Screen::Flavour => {
+                sig = signature_u32(sig, app.flavour.map_or(9, flavour_index) as u32);
+                for i in 0..2 {
+                    sig = signature_u32(sig, app.stored.keys[i].is_some() as u32);
+                    sig = signature_fold(sig, &app.account[i][..app.account_len[i] as usize]);
+                }
+            }
+            Screen::List => {
+                sig = signature_u32(sig, app.hello_answered as u32);
+                sig = signature_u32(sig, app.list_loaded as u32);
+                let idx = flavour_index(app.flavour.unwrap_or(Flavour::Anemo));
+                sig = signature_fold(sig, &app.account[idx][..app.account_len[idx] as usize]);
+                sig = signature_fold(sig, &app.app_name[idx][..app.app_name_len[idx] as usize]);
+                for conv in &convs()[..app.conv_count] {
+                    sig = signature_fold(sig, conv.handle());
+                    sig = signature_fold(sig, &conv.name[..conv.name_len as usize]);
+                    sig = signature_fold(sig, &conv.preview[..conv.preview_len as usize]);
+                    sig = signature_u32(sig, conv.unread);
+                    sig = signature_u32(sig, conv.mentions);
+                    sig = signature_u32(sig, conv.encrypted as u32);
+                }
+            }
+            Screen::Thread => {
+                sig = signature_fold(sig, app.thread_handle());
+                sig = signature_fold(sig, &app.thread_name[..app.thread_name_len as usize]);
+                sig = signature_u32(sig, app.thread_loaded as u32);
+                sig = signature_u32(sig, app.thread_group as u32);
+                for msg in &msgs()[..app.msg_count] {
+                    sig = signature_fold(sig, msg.handle());
+                    sig = signature_fold(sig, &msg.body[..msg.body_len as usize]);
+                    sig = signature_fold(sig, &msg.sender[..msg.sender_len as usize]);
+                    sig = signature_fold(sig, &msg.time[..msg.time_len as usize]);
+                    sig = signature_fold(sig, &msg.reactions[..msg.reactions_len as usize]);
+                    sig = signature_u32(sig, msg.own as u32);
+                    sig = signature_fold(sig, msg.state.label().as_bytes());
+                }
+            }
+            Screen::Pairing => {
+                sig = signature_u32(sig, app.pair_stage as u32);
+                sig = signature_u32(sig, app.entropy.ready() as u32);
+                sig = signature_u32(
+                    sig,
+                    app.flavour.map_or(9, flavour_index) as u32,
                 );
             }
+            Screen::Sas => {
+                sig = signature_fold(sig, &app.sas_code);
+                sig = signature_u32(sig, app.pair_stage as u32);
+            }
+            Screen::Draft => {
+                sig = signature_fold(sig, &draft_disp()[..app.draft_disp_len]);
+            }
+            _ => {}
         }
-        api.show();
+        sig
+    }
+
+    /// Render: rebuild the page when its signature changed, then
+    /// apply the dirty-property updates (progress, entropy, banner,
+    /// status) on the objects that already exist.
+    fn render(ui: &mut Ui, b: &mut Batch, lv: &Lv, api: &Api, app: &App) {
+        let sig = screen_signature(app, ui.accent);
+        if ui.built_screen != Some(app.screen) || ui.built_sig != sig {
+            build_screen(ui, b, lv, app);
+            ui.built_sig = sig;
+        }
+        // Pairing progress and entropy, in place.
+        if app.screen == Screen::Pairing && ui.progress_bar != ROOT {
+            let (percent, text_hash) = match app.pair_stage {
+                PairStage::ComputingPublic | PairStage::ComputingShared => {
+                    let (done, total) = ladder()
+                        .as_ref()
+                        .map(|running| running.progress())
+                        .unwrap_or((0, 1));
+                    ((done as i32 * 100 / total.max(1) as i32), 1u32)
+                }
+                _ => (app.entropy.progress_percent() as i32, app.entropy.actions),
+            };
+            if percent != ui.shown_progress {
+                let _ = b.value(ui.progress_bar, percent, false);
+                ui.shown_progress = percent;
+            }
+            if text_hash != ui.shown_entropy {
+                ui.shown_entropy = text_hash;
+                let text: &str = match app.pair_stage {
+                    PairStage::ComputingPublic | PairStage::ComputingShared => {
+                        "making the key"
+                    }
+                    _ if app.entropy.ready() => "ready to pair",
+                    _ => "",
+                };
+                if text.is_empty() {
+                    // "12 taps and turns", digits by hand.
+                    let mut num = [0u8; 24];
+                    let actions = app.entropy.actions.min(99);
+                    let mut at = 0usize;
+                    if actions >= 10 {
+                        num[at] = b'0' + (actions / 10) as u8;
+                        at += 1;
+                    }
+                    num[at] = b'0' + (actions % 10) as u8;
+                    at += 1;
+                    let tail = b" taps and turns";
+                    num[at..at + tail.len()].copy_from_slice(tail);
+                    at += tail.len();
+                    let _ = b.text(
+                        ui.progress_label,
+                        core::str::from_utf8(&num[..at]).unwrap_or(""),
+                    );
+                } else {
+                    let _ = b.text(ui.progress_label, text);
+                }
+            }
+            submit(b, lv);
+        }
+        // Banner and status overlays, in place.
+        let banner_sig = if app.banner_active(api) {
+            crate::logic::signature_fold(
+                crate::logic::SIGNATURE_SEED,
+                &app.banner[..app.banner_len],
+            )
+        } else {
+            0
+        };
+        if banner_sig != ui.shown_banner {
+            ui.shown_banner = banner_sig;
+            if banner_sig == 0 {
+                let _ = b.flags(ui.banner_card, &[Flag::Hidden], &[]);
+            } else {
+                let text = core::str::from_utf8(&app.banner[..app.banner_len]).unwrap_or("");
+                let _ = b.text(ui.banner_label, cut(text));
+                let _ = b.flags(ui.banner_card, &[], &[Flag::Hidden]);
+            }
+            submit(b, lv);
+        }
+        let status_sig = if app.status_len > 0
+            && (app.status_until.wrapping_sub(api.now()) as i32) > 0
+        {
+            let sig = crate::logic::signature_fold(
+                crate::logic::SIGNATURE_SEED,
+                &app.status[..app.status_len],
+            );
+            crate::logic::signature_u32(sig, app.status_error as u32)
+        } else {
+            0
+        };
+        if status_sig != ui.shown_status {
+            ui.shown_status = status_sig;
+            if status_sig == 0 {
+                let _ = b.flags(ui.status_card, &[Flag::Hidden], &[]);
+            } else {
+                let text = core::str::from_utf8(&app.status[..app.status_len]).unwrap_or("");
+                let _ = b.text(ui.status_label, cut(text));
+                let _ = b.style(
+                    ui.status_label,
+                    Prop::TextColor,
+                    0,
+                    if app.status_error { RED_I } else { WHITE_I },
+                );
+                let _ = b.flags(ui.status_card, &[], &[Flag::Hidden]);
+            }
+            submit(b, lv);
+        }
+    }
+
+    impl App {
+        fn on_action(&mut self, api: &Api, action: Action, long_press: bool) {
+            if long_press {
+                if let Action::Bubble(index) = action {
+                    let index = index as usize;
+                    if self.screen == Screen::Thread && index < self.msg_count {
+                        let msg = msgs()[index];
+                        let handle = msg.handle();
+                        self.tapback_handle[..handle.len()].copy_from_slice(handle);
+                        self.tapback_handle_len = handle.len() as u8;
+                        self.screen = Screen::Tapback;
+                        self.start_vibrate(api, 1);
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
+            match action {
+                Action::None => {}
+                Action::PageTap => {
+                    if self.screen == Screen::Pairing
+                        && self.pair_stage == PairStage::Gathering
+                    {
+                        self.entropy.tap(0, 0, api.now());
+                        self.dirty = true;
+                    }
+                }
+                Action::Banner => {
+                    if self.banner_active(api) && self.session.is_some() {
+                        let handle = self.banner_handle;
+                        let handle_len = self.banner_handle_len as usize;
+                        let mut name = [0u8; NAME_CAP];
+                        let mut name_len = 0usize;
+                        let mut group = false;
+                        for conv in convs()[..self.conv_count].iter() {
+                            if conv.handle() == &handle[..handle_len] {
+                                name = conv.name;
+                                name_len = conv.name_len as usize;
+                                group = conv.group;
+                            }
+                        }
+                        if self.screen == Screen::Thread {
+                            self.send_simple(api, b'x');
+                        }
+                        self.open_thread(api, &handle[..handle_len], &name[..name_len], group);
+                    }
+                }
+                Action::Flavour(i) => {
+                    let flavour = if i == 0 { Flavour::Anemo } else { Flavour::Vireo };
+                    self.choose_flavour(api, flavour);
+                }
+                Action::Forget => self.forget_pairing(api),
+                Action::ToFlavour => {
+                    self.screen = Screen::Flavour;
+                    self.dirty = true;
+                }
+                Action::Conv(i) => {
+                    let i = i as usize;
+                    if self.screen == Screen::List && i < self.conv_count {
+                        let conv = convs()[i];
+                        self.open_thread(
+                            api,
+                            conv.handle(),
+                            &conv.name[..conv.name_len as usize],
+                            conv.group,
+                        );
+                    }
+                }
+                Action::Reply => {
+                    self.screen = Screen::Reply;
+                    self.dirty = true;
+                }
+                Action::Older => {
+                    if self.thread_loaded
+                        && api.now().wrapping_sub(self.last_older_req) >= 3000
+                    {
+                        self.last_older_req = api.now();
+                        self.loading_older = true;
+                        let handle = self.thread_handle;
+                        let handle_len = self.thread_handle_len as usize;
+                        self.send_conv(api, b'o', &handle[..handle_len]);
+                        self.set_status(api, b"Loading older...", false, 3000);
+                    }
+                }
+                Action::Bubble(_) => {}
+                Action::Dictate => self.start_dictation(api),
+                Action::ReactLast => {
+                    if let Some(msg) = (0..self.msg_count)
+                        .rev()
+                        .map(|i| msgs()[i])
+                        .find(|m| !m.own)
+                    {
+                        let handle = msg.handle();
+                        self.tapback_handle[..handle.len()].copy_from_slice(handle);
+                        self.tapback_handle_len = handle.len() as u8;
+                        self.screen = Screen::Tapback;
+                        self.dirty = true;
+                    } else {
+                        self.set_status(api, b"Nothing to react to", false, 3000);
+                    }
+                }
+                Action::Quick(i) => {
+                    if let Some(text) = QUICK_REPLIES.get(i as usize) {
+                        self.send_reply(api, text.as_bytes());
+                    }
+                }
+                Action::Tapback(i) => {
+                    if let Some(tapback) = TAPBACKS.get(i as usize) {
+                        self.send_reaction(api, tapback.name);
+                    }
+                }
+                Action::Pair => {
+                    if self.entropy.ready() {
+                        self.start_pairing(api);
+                    } else {
+                        self.entropy.tap(0, 0, api.now());
+                        self.dirty = true;
+                    }
+                }
+                Action::NotNow => {
+                    self.leave_pairing(api);
+                    self.suppress_pairing = true;
+                    self.screen = Screen::Flavour;
+                    self.dirty = true;
+                }
+                Action::Match => self.confirm_pairing(api),
+                Action::No => self.refuse_pairing(api, b"Pairing refused"),
+                Action::Stop => {
+                    self.send_simple(api, b's');
+                    self.screen = Screen::Reply;
+                    self.dirty = true;
+                }
+                Action::Send => {
+                    let mut draft = [0u8; DRAFT_CAP];
+                    draft[..self.draft_len].copy_from_slice(&draft_buf()[..self.draft_len]);
+                    let draft_len = self.draft_len;
+                    self.send_reply(api, &draft[..draft_len]);
+                }
+                Action::Again => self.start_dictation(api),
+                Action::Discard => {
+                    self.draft_len = 0;
+                    self.screen = Screen::Reply;
+                    self.dirty = true;
+                }
+            }
+        }
     }
 
     fn ms_until(now: u32, deadline: u32) -> u32 {
@@ -1865,8 +2129,27 @@ mod device {
             n if n > 0 => decode_blob(&blob[..n as usize]),
             _ => Stored::fresh(),
         };
+        // Native LVGL needs ABI 1.2; on an older loader (or the
+        // simulator, where lv_submit answers -95) there is no screen
+        // to draw, so leave cleanly rather than crash.
+        let Some(lv) = api.lv() else { return -95 };
+        let Some(mut batch) = Batch::new() else { return -1 };
+        // Fonts in a batch of their own, then the root theme: pure
+        // black, white system-font text inherited by every label.
+        let _ = stock::font(&mut batch);
+        let _ = batch.font(FONT_SMALL, StockFont::F24M);
+        let _ = batch.font(FONT_BODY, StockFont::F28M);
+        let _ = batch.font(FONT_BIG, StockFont::F48M);
+        submit(&mut batch, &lv);
+        let _ = stock::theme(&mut batch);
+        let _ = batch.style(ROOT, Prop::BgColor, 0, stock::BLACK);
+        let _ = batch.style(ROOT, Prop::BgOpa, 0, 255);
+        submit(&mut batch, &lv);
+        // The user's watch-face accent, or the stock accent when the
+        // loader cannot say.
+        let mut ui = Ui::new(cmf_wp2_app::accent::accent_or_stock(api));
         let mut app = App::new(stored);
-        draw(api, &mut app);
+        render(&mut ui, &mut batch, &lv, api, &app);
         app.dirty = false;
         if app.flavour.is_some() {
             app.send_hello(api);
@@ -1875,7 +2158,7 @@ mod device {
 
         loop {
             // Wake for: vibrate pulses, hello retries, outbox pacing,
-            // banner/status expiry, long-press, keep-screen, and the
+            // banner/status expiry, keep-screen, and the
             // pairing wait. Idle forever on a static screen.
             let now = api.now();
             let mut wait = u32::MAX;
@@ -1896,9 +2179,6 @@ mod device {
             }
             if app.status_len > 0 {
                 wait = wait.min(ms_until(now, app.status_until));
-            }
-            if let Some(down_at) = app.touch_down_at {
-                wait = wait.min(ms_until(now, down_at.wrapping_add(600)));
             }
             if matches!(
                 app.pair_stage,
@@ -1953,7 +2233,6 @@ mod device {
                         app.screen = Screen::Flavour;
                         app.set_status(api, b"Pairing timed out", true, 6000);
                     }
-                    app.check_long_press(api);
                 }
                 Some(e) => match e.kind {
                     BUTTON => {
@@ -1987,12 +2266,33 @@ mod device {
                         if app.keep_until.is_some() {
                             api.keep_screen_on(true);
                         }
+                        // The face or its accent may have changed
+                        // while we were covered.
+                        ui.accent = cmf_wp2_app::accent::accent_or_stock(api);
                         app.send_hello(api);
                         app.dirty = true;
                     }
-                    TOUCH_DOWN => app.on_touch_down(api, e.x, e.y),
-                    TOUCH_UP => app.on_touch_up(),
-                    CROWN => app.on_crown(api, e.delta),
+                    LV => {
+                        // y is the LVGL event code: 7 clicked, 5
+                        // long-pressed (a bubble opens tapbacks).
+                        let action = ui.action_for(Obj(e.x as u16));
+                        if e.y == 7 {
+                            app.on_action(api, action, false);
+                        } else if e.y == 5 {
+                            app.on_action(api, action, true);
+                        }
+                    }
+                    CROWN => {
+                        // Scrollable pages take the crown through
+                        // their scroll bar; only pairing, which has
+                        // no knob, hears it here, as entropy.
+                        if app.screen == Screen::Pairing
+                            && app.pair_stage == PairStage::Gathering
+                        {
+                            app.entropy.crown(e.delta, api.now());
+                            app.dirty = true;
+                        }
+                    }
                     MOTION => {
                         if app.screen == Screen::Pairing && app.pair_stage == PairStage::Gathering {
                             if let Some(motion) = api.motion() {
@@ -2026,7 +2326,7 @@ mod device {
                 }
             }
             if app.dirty {
-                draw(api, &mut app);
+                render(&mut ui, &mut batch, &lv, api, &app);
                 app.dirty = false;
                 // Mark read only once the snapshot has been shown.
                 if app.mark_read_pending && app.thread_loaded && app.screen == Screen::Thread {

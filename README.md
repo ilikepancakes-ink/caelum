@@ -4,7 +4,7 @@
 
 Two chat apps that are siblings, in one repository:
 
-| | | |
+| Icon | Name | Protocol |
 | --- | --- | --- |
 | <img src="apps/anemo/icons/icon.svg" width="64" alt=""> | [**Anemo**](apps/anemo/README.md) | for [Matrix](https://matrix.org) |
 | <img src="apps/vireo/icons/icon.svg" width="64" alt=""> | [**Vireo**](apps/vireo/README.md) | for [XMPP](https://xmpp.org) |
@@ -68,7 +68,7 @@ What both apps do is below. Their READMEs say what each does besides:
   and picture under it. Where loading the preview would tell someone about
   you, it waits until you tap **Preview**.
 - Notifications for new messages in chats you are not looking at, with the
-  sender, their picture (not yet on macOS and Windows) and the start of the
+  sender, their picture and the start of the
   message. Clicking one opens the chat, and reading the chat, here or on
   another device, removes it. The bell in a chat's header sets what notifies
   you there: the default, every message, only mentions, or nothing.
@@ -167,7 +167,7 @@ The programs are `target/release/anemo` and `target/release/vireo`. They run
 on Wayland and X11 and need a Vulkan driver.
 
 Wayland compositors find a window's icon through the desktop entry named
-after its app id (`im.anemo.Anemo` or `im.caelum.Vireo`), so without one the
+after its app id (`im.caelum.Anemo` or `im.caelum.Vireo`), so without one the
 window shows a generic icon. `scripts/install-linux.sh anemo` (or `vireo`)
 installs the entry and icons into `~/.local/share`; with `--bin` it also
 installs the program into `~/.local/bin`.
@@ -250,7 +250,7 @@ checks its SHA-256. Its licence (SIL OFL 1.1) is committed next to it in
 `android/app/src/main/assets/fonts/`.
 
 Both apps come from the one Gradle project, as the product flavors `anemo`
-(`im.anemo.app`) and `vireo` (`im.caelum.vireo`), so they install side by
+(`im.caelum.anemo`) and `vireo` (`im.caelum.vireo`), so they install side by
 side. The Java code is the same in both, and finds its app's name and library
 in `BuildConfig`; each has its icons, colors and what else it asks of Android
 in `apps/<app>/android`.
@@ -471,6 +471,7 @@ show a single version.
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p caelum-ui --features demo --all-targets -- -D warnings  # and the screenshots
 cargo clippy --target wasm32-unknown-unknown -p anemo-web -p anemo-web-wake \
   -p vireo-web -p vireo-web-wake -p caelum-web -p caelum-web-wake -p caelum-ui \
   -p caelum-call -p caelum-matrix -p caelum-xmpp -p caelum-core -p caelum-omemo -- -D warnings
@@ -480,6 +481,7 @@ cargo ndk -t arm64-v8a -P 26 clippy -p anemo-android -p vireo-android \
   -p caelum-android --profile android-dev -- -D warnings
 scripts/check-split.sh          # neither app has the other's protocol in it
 scripts/check-android-java.py   # Java and Rust agree on the native methods
+scripts/check-layout.py         # the interface uses the shared sizes and edges
 # The tests against real servers, which it starts in Podman or Docker:
 scripts/test-live.sh            # or some of: matrix oauth xmpp omemo livekit
 # By hand, Matrix tests against a server need one with open registration, such as a

@@ -21,7 +21,7 @@ settings at once. The choice and each pairing are kept on the watch.
 | Piece | Where |
 | --- | --- |
 | The wire protocol and its cryptography, shared by the phone and the watch | `crates/caelum-watch` |
-| The watch app (FMC, Rust, canvas) | `watch/messages` |
+| The watch app (FMC, Rust, native LVGL) | `watch/messages` |
 | The conversation snapshots, watch commands and the settings section | `crates/caelum-ui` (`watch.rs`, `settings.rs`) |
 | The Android companion: the BLE link next to Nothing X, dictation | `android/app/src/main/java/im/caelum/app/Watch*.java`, `crates/caelum-android/src/watch.rs` |
 | The iOS companion: the same link and settings in Swift | `ios/` |

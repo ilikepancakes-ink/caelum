@@ -11,7 +11,7 @@ side: screens, snapshots, persistence and pairing entropy.
 ```
 Cargo.toml    package "messages"; detached from the Caelum workspace
 icon.svg      96x96 speech bubble
-store.toml    store metadata (custom_ui = "drawing": canvas, not LVGL)
+store.toml    store metadata (native LVGL, ABI 1.2)
 store.md      store page text
 src/logic.rs  pure logic + host unit tests: snapshot parsing, field
               encoding of outgoing messages, sanitize/wrap, bubble

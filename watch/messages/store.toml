@@ -2,7 +2,6 @@ name = "Messages"
 summary = "Anemo and Vireo chats from your wrist: conversations, bubbles, quick replies, tapbacks, dictation via the phone."
 version = "0.1.0"
 author = "Vel"
-# Canvas UI (rect/text/show), not LVGL: the screens are bubbles, rows
-# and buttons drawn directly, which keeps the package small and the
-# layout exact on the round panel.
-custom_ui = "drawing"
+# Native LVGL widgets through ABI 1.2, in the stock look: pill cards
+# on pure black, the round scroll bar, and the watch-face accent
+# colour. Needs a loader with ABI 1.2 or newer.
