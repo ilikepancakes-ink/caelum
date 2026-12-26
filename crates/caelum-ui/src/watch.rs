@@ -1054,14 +1054,23 @@ impl ChatState {
                     self.watch_send_error("Nothing to send.");
                     return;
                 }
-                if self.account(&place.0).is_none() {
+                let Some(account) = self.account(&place.0) else {
                     self.watch_send_error("That account is no longer signed in.");
                     return;
-                }
-                // The notification reply path, which sends whether or
-                // not the conversation is open on the phone and marks
-                // it read, as answering from the watch should.
-                self.notification_reply(place.0, place.1, None, text, cx);
+                };
+                // A plain send, not a notification reply: the watch
+                // answers conversations whether or not a notification
+                // for them is still active, and the notification path
+                // refuses when none is. Marking read is separate, as
+                // answering from the watch should.
+                account.send(MessageCommand::SendText {
+                    conversation: place.1.clone(),
+                    body: text.trim().to_owned(),
+                    reply_to: None,
+                    mentions: Vec::new(),
+                    thread: None,
+                });
+                account.send(ConversationCommand::MarkRead(place.1));
                 self.watch_send_status("Sent");
             }
             b'k' => {
@@ -1625,8 +1634,9 @@ mod tests {
         assert_eq!(fields[2], "");
         let handle: u64 = fields[0].parse().unwrap();
 
-        // A reply crosses sealed and is sent as a notification reply,
-        // which works with the conversation closed on the phone.
+        // A reply crosses sealed and is sent as a plain message, not
+        // a notification reply, so it works with the conversation
+        // closed on the phone and no notification active.
         let reply = logical(b'r', |writer| {
             let _ = writer.number(handle);
             let _ = writer.text("on my way");
@@ -1641,8 +1651,8 @@ mod tests {
         assert!(
             sent_commands.iter().any(|command| matches!(
                 command,
-                caelum_core::BackendCommand::Conversation(
-                    ConversationCommand::ReplyToNotification { body, .. }
+                caelum_core::BackendCommand::Message(
+                    MessageCommand::SendText { body, .. }
                 ) if body == "on my way"
             )),
             "commands: {sent_commands:?}"
