@@ -26,6 +26,7 @@ extern crate std;
 
 mod chunks;
 mod fields;
+pub mod ladder;
 pub mod pairing;
 mod sanitize;
 mod session;
@@ -36,6 +37,7 @@ pub use chunks::{
 #[cfg(feature = "std")]
 pub use fields::VecFieldWriter;
 pub use fields::{FieldWriter, Fields, split_message};
+pub use ladder::Ladder;
 pub use pairing::{Flavour, Pairing, key_id, long_term_key, sas};
 #[cfg(feature = "std")]
 pub use sanitize::sanitize;

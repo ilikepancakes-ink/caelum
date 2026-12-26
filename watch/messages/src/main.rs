@@ -73,6 +73,7 @@ mod device {
     static mut DRAFT: [u8; DRAFT_CAP] = [0; DRAFT_CAP];
     static mut DRAFT_DISP: [u8; DRAFT_CAP] = [0; DRAFT_CAP];
     static mut LINES: [(u16, u16); 32] = [(0, 0); 32];
+    static mut LADDER: Option<caelum_watch::Ladder> = None;
 
     fn convs() -> &'static mut [Conv; MAX_CONVS] {
         unsafe { &mut *core::ptr::addr_of_mut!(CONVS) }
@@ -105,11 +106,19 @@ mod device {
     fn lines_buf() -> &'static mut [(u16, u16); 32] {
         unsafe { &mut *core::ptr::addr_of_mut!(LINES) }
     }
+    fn ladder() -> &'static mut Option<caelum_watch::Ladder> {
+        unsafe { &mut *core::ptr::addr_of_mut!(LADDER) }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PairStage {
         Gathering,
+        // The key exchange is computed a few bits per frame: one
+        // whole scalar multiplication blocks the event loop for
+        // seconds on this watch, and the system kills the app.
+        ComputingPublic,
         WaitingPhone,   // p sent, P not yet here
+        ComputingShared,
         WaitingVerdict, // c sent, C not yet here
     }
 
@@ -152,7 +161,10 @@ mod device {
         // Pairing
         entropy: Entropy,
         pair_stage: PairStage,
-        pairing: Option<caelum_watch::Pairing>,
+        pair_seed: Option<[u8; 32]>,
+        phone_public: [u8; 32],
+        phone_code: [u8; 6],
+        phone_code_len: u8,
         watch_public: [u8; 32],
         pending_key: Option<[u8; 32]>,
         sas_code: [u8; 6],
@@ -227,7 +239,10 @@ mod device {
                 draft_disp_len: 0,
                 entropy: Entropy::new(),
                 pair_stage: PairStage::Gathering,
-                pairing: None,
+                pair_seed: None,
+                phone_public: [0; 32],
+                phone_code: [b'0'; 6],
+                phone_code_len: 0,
                 watch_public: [0; 32],
                 pending_key: None,
                 sas_code: [b'0'; 6],
@@ -438,7 +453,7 @@ mod device {
         fn enter_pairing(&mut self, api: &Api) {
             self.screen = Screen::Pairing;
             self.pair_stage = PairStage::Gathering;
-            self.pairing = None;
+            self.pair_seed = None;
             self.pending_key = None;
             api.accelerometer(true);
             self.keep_screen(api);
@@ -467,15 +482,79 @@ mod device {
                 time_fields[7..9].copy_from_slice(&t.millis.to_le_bytes());
             }
             self.entropy.season(api.now(), battery, &time_fields);
-            let pairing = caelum_watch::Pairing::from_seed(self.entropy.seed());
-            self.watch_public = pairing.public_key();
-            self.pairing = Some(pairing);
-            self.pair_stage = PairStage::WaitingPhone;
+            let seed = self.entropy.seed();
+            self.pair_seed = Some(seed);
+            *ladder() = Some(caelum_watch::Ladder::public_key(seed));
+            self.pair_stage = PairStage::ComputingPublic;
             self.pair_sent_at = api.now();
-            if let Some(len) = encode_pair(out_logical(), flavour, &self.watch_public) {
-                self.send_logical(api, true, len);
+            self.set_status(api, b"Making the pairing key", false, 60_000);
+            self.dirty = true;
+            let _ = flavour;
+        }
+
+        /// One slice of pairing computation, called every frame while
+        /// a ladder is running. Four bits a frame keeps each slice
+        /// short; the whole exchange takes a second or two of frames
+        /// with the progress bar moving, instead of one long block.
+        fn pair_step(&mut self, api: &Api) {
+            let Some(running) = ladder().as_mut() else { return };
+            if !running.step(4) {
+                self.dirty = true;
+                return;
             }
-            self.set_status(api, b"Open Watch settings on the phone", false, 10_000);
+            let Some(result) = ladder().take().and_then(|done| done.finish()) else {
+                return;
+            };
+            let Some(flavour) = self.flavour else { return };
+            match self.pair_stage {
+                PairStage::ComputingPublic => {
+                    self.watch_public = result;
+                    self.pair_stage = PairStage::WaitingPhone;
+                    self.pair_sent_at = api.now();
+                    if let Some(len) =
+                        encode_pair(out_logical(), flavour, &self.watch_public)
+                    {
+                        self.send_logical(api, true, len);
+                    }
+                    self.set_status(
+                        api,
+                        b"Open Watch settings on the phone",
+                        false,
+                        10_000,
+                    );
+                }
+                PairStage::ComputingShared => {
+                    if result == [0u8; 32] {
+                        self.refuse_pairing(api, b"Pairing refused: bad phone key");
+                        return;
+                    }
+                    let code = caelum_watch::sas(
+                        &result,
+                        flavour,
+                        &self.watch_public,
+                        &self.phone_public,
+                    );
+                    if code[..] != self.phone_code[..self.phone_code_len as usize] {
+                        // The code the phone sent is not the code this
+                        // exchange derives: someone is in the middle, or
+                        // the phone is broken. Refuse without asking.
+                        self.refuse_pairing(api, b"Codes did not match - refused");
+                        self.start_vibrate(api, 2);
+                        return;
+                    }
+                    self.sas_code = code;
+                    self.pending_key = Some(caelum_watch::long_term_key(
+                        &result,
+                        flavour,
+                        &self.watch_public,
+                        &self.phone_public,
+                    ));
+                    self.pair_stage = PairStage::Gathering;
+                    self.screen = Screen::Sas;
+                    self.keep_screen(api);
+                }
+                _ => {}
+            }
             self.dirty = true;
         }
 
@@ -485,7 +564,7 @@ mod device {
                     self.send_logical(api, true, len);
                 }
             }
-            self.pairing = None;
+            self.pair_seed = None;
             self.pending_key = None;
             self.leave_pairing(api);
             self.screen = Screen::Flavour;
@@ -720,7 +799,7 @@ mod device {
                     if self.pair_stage == PairStage::WaitingPhone {
                         // e.g. pairing is not open in phone settings.
                         self.pair_stage = PairStage::Gathering;
-                        self.pairing = None;
+                        self.pair_seed = None;
                     }
                 }
                 _ => {}
@@ -788,33 +867,19 @@ mod device {
             if answer.flavour != Some(flavour) {
                 return;
             }
-            let Some(pairing) = &self.pairing else { return };
-            let shared = match pairing.shared_secret(&answer.phone_public) {
-                Ok(shared) => shared,
-                Err(_) => {
-                    self.refuse_pairing(api, b"Pairing refused: bad phone key");
-                    return;
-                }
-            };
-            let code =
-                caelum_watch::sas(&shared, flavour, &self.watch_public, &answer.phone_public);
-            if code[..] != answer.code[..answer.code_len as usize] {
-                // The code the phone sent is not the code this
-                // exchange derives: someone is in the middle, or the
-                // phone is broken. Refuse without asking.
-                self.refuse_pairing(api, b"Codes did not match - refused");
-                self.start_vibrate(api, 2);
-                return;
-            }
-            self.sas_code = code;
-            self.pending_key = Some(caelum_watch::long_term_key(
-                &shared,
-                flavour,
-                &self.watch_public,
-                &answer.phone_public,
+            let Some(seed) = self.pair_seed else { return };
+            self.phone_public = answer.phone_public;
+            self.phone_code = [b'0'; 6];
+            let code_len = (answer.code_len as usize).min(6);
+            self.phone_code[..code_len].copy_from_slice(&answer.code[..code_len]);
+            self.phone_code_len = code_len as u8;
+            *ladder() = Some(caelum_watch::Ladder::shared_secret(
+                seed,
+                answer.phone_public,
             ));
-            self.screen = Screen::Sas;
-            self.keep_screen(api);
+            self.pair_stage = PairStage::ComputingShared;
+            self.pair_sent_at = api.now();
+            self.set_status(api, b"Checking the phone key", false, 60_000);
             self.dirty = true;
         }
 
@@ -826,7 +891,7 @@ mod device {
                 return;
             }
             self.leave_pairing(api);
-            self.pairing = None;
+            self.pair_seed = None;
             self.pair_stage = PairStage::Gathering;
             if kept {
                 if let (Some(flavour), Some(key)) = (self.flavour, self.pending_key.take()) {
@@ -1677,6 +1742,18 @@ mod device {
                 button(api, 123, 330, 220, 52, "Pair", app.entropy.ready());
                 button(api, 153, 396, 160, 40, "Not now", false);
             }
+            PairStage::ComputingPublic | PairStage::ComputingShared => {
+                let (done, total) = ladder()
+                    .as_ref()
+                    .map(|running| running.progress())
+                    .unwrap_or((0, 1));
+                api.rect(83, 330, 300, 14, ROW_BG);
+                let filled = (done as u32 * 300 / total.max(1) as u32) as u16;
+                if filled > 0 {
+                    api.rect(83, 330, filled, 14, ACCENT);
+                }
+                text_c(api, 372, "making the key...", WHITE);
+            }
             _ => {
                 text_c(api, 340, "waiting for phone...", WHITE);
                 text_c(api, 372, "open Watch settings there", DIM);
@@ -1823,7 +1900,12 @@ mod device {
             if let Some(down_at) = app.touch_down_at {
                 wait = wait.min(ms_until(now, down_at.wrapping_add(600)));
             }
-            if app.pair_stage != PairStage::Gathering {
+            if matches!(
+                app.pair_stage,
+                PairStage::ComputingPublic | PairStage::ComputingShared
+            ) {
+                wait = 0;
+            } else if app.pair_stage != PairStage::Gathering {
                 wait = wait.min(ms_until(now, app.pair_sent_at.wrapping_add(20_000)));
             }
 
@@ -1853,7 +1935,7 @@ mod device {
                         && now.wrapping_sub(app.pair_sent_at) >= 20_000
                     {
                         app.pair_stage = PairStage::Gathering;
-                        app.pairing = None;
+                        app.pair_seed = None;
                         app.set_status(
                             api,
                             b"No answer. Open Watch settings on phone, tap Pair",
@@ -1865,7 +1947,7 @@ mod device {
                         && now.wrapping_sub(app.pair_sent_at) >= 30_000
                     {
                         app.pair_stage = PairStage::Gathering;
-                        app.pairing = None;
+                        app.pair_seed = None;
                         app.pending_key = None;
                         app.leave_pairing(api);
                         app.screen = Screen::Flavour;
@@ -1928,6 +2010,12 @@ mod device {
                 },
             }
 
+            if matches!(
+                app.pair_stage,
+                PairStage::ComputingPublic | PairStage::ComputingShared
+            ) {
+                app.pair_step(api);
+            }
             app.drain(api);
             app.pump(api);
 
