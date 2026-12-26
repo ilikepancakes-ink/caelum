@@ -735,14 +735,27 @@ impl Omemo {
                 data,
             });
         }
-        self.save()?;
-        Ok(Encrypted {
+        let encrypted = Encrypted {
             version,
             sid: self.state.device_id,
             keys,
             iv,
             payload,
-        })
+        };
+        // The advanced chains are kept before the message can go out, so
+        // a crash cannot reuse a counter. The body is kept with them:
+        // the archive copy of an own message has no key for this device,
+        // so the cache is the only way back to its text.
+        self.save()?;
+        if let (Some(plaintext), Some(key)) = (plaintext, cache_key(&encrypted))
+            && let Ok(body) = std::str::from_utf8(plaintext)
+        {
+            self.remember(key, body.to_owned());
+            if let Err(e) = self.save_history() {
+                log::warn!("keeping the sent body: {e}");
+            }
+        }
+        Ok(encrypted)
     }
 
     /// Decrypts a message from `sender` (a bare JID).
@@ -823,23 +836,40 @@ impl Omemo {
             }
             None => false,
         };
+        let plaintext = match (&encrypted.payload, version) {
+            (Some(payload), Version::Legacy) => {
+                Some(payload::open(&key_material, &encrypted.iv, payload))
+            }
+            (Some(payload), Version::Two) => Some(payload::open_2(&key_material, payload)),
+            (None, _) => None,
+        };
+        let plaintext = match plaintext {
+            Some(Ok(bytes)) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| Error::Payload),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        };
         self.unsaved = true;
+        // The body is kept before the state that consumed its key: were
+        // the app to end between the two, the archive copy would meet a
+        // spent message key and read as undecryptable, although it was
+        // read. Archived messages are written together by the caller,
+        // history first, for the same reason.
+        if save
+            && let Ok(Some(body)) = &plaintext
+            && let Some(key) = cache_key(encrypted)
+        {
+            self.remember(key, body.clone());
+            if let Err(e) = self.save_history() {
+                log::warn!("keeping the decrypted body: {e}");
+            }
+        }
         // New pre keys are published next, so they are kept before that.
         if save || republish {
             self.save()?;
         }
-
-        let plaintext = match (&encrypted.payload, version) {
-            (Some(payload), Version::Legacy) => {
-                Some(payload::open(&key_material, &encrypted.iv, payload)?)
-            }
-            (Some(payload), Version::Two) => Some(payload::open_2(&key_material, payload)?),
-            (None, _) => None,
-        };
-        let plaintext = match plaintext {
-            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| Error::Payload)?),
-            None => None,
-        };
+        let plaintext = plaintext?;
         Ok(Decrypted {
             plaintext,
             version,
@@ -1240,6 +1270,38 @@ mod tests {
             .unwrap();
         assert_eq!(text(&bob.decrypt(ALICE, &message).unwrap()), Some("after"));
         assert!(Omemo::open(dir.path(), [0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn a_decrypted_body_is_kept_with_the_state_that_consumed_its_key() {
+        // The archive copy of a message read live is shown from the
+        // cache of bodies. If the body were only written on a later
+        // tick, ending the app in between would leave the archive copy
+        // facing a spent message key: "already decrypted", although it
+        // was read. The same goes for an own message's archive copy.
+        let dir = tempfile::tempdir().unwrap();
+        let key = [42u8; 32];
+        let mut alice = Omemo::in_memory();
+        let (sent, received) = {
+            let mut bob = Omemo::open(dir.path(), key).unwrap();
+            introduce(&mut alice, &mut bob, Version::Two);
+            let to_bob = alice.recipients(&[BOB]);
+            let received = alice
+                .encrypt(Version::Two, &to_bob, Some(b"hello"))
+                .unwrap();
+            bob.decrypt(ALICE, &received).unwrap();
+            bob.set_device_list(Version::Two, ALICE, vec![alice.device_id()])
+                .unwrap();
+            let to_alice = bob.recipients(&[ALICE]);
+            let sent = bob
+                .encrypt(Version::Two, &to_alice, Some(b"hi Alice"))
+                .unwrap();
+            (sent, received)
+            // No save_history: the app ends here.
+        };
+        let bob = Omemo::open(dir.path(), key).unwrap();
+        assert_eq!(bob.cached(&cache_key(&received).unwrap()), Some("hello"));
+        assert_eq!(bob.cached(&cache_key(&sent).unwrap()), Some("hi Alice"));
     }
 
     #[test]

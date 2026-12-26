@@ -124,6 +124,15 @@ struct ReceiverChain {
     skipped: Vec<MessageKeys>,
 }
 
+/// The key of a message skipped over, kept after its receiving chain is
+/// gone: a message delayed past several ratchet steps (offline, then
+/// archive and live copies interleaved) still has to decrypt.
+#[derive(Clone, Serialize, Deserialize)]
+struct SkippedKey {
+    ratchet_key: PublicKey,
+    keys: MessageKeys,
+}
+
 /// What an initiated session sends along until the other side answers, so
 /// it can build the session too.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +160,10 @@ pub struct SessionState {
     sender_chain: ChainKey,
     previous_counter: u32,
     receiver_chains: Vec<ReceiverChain>,
+    /// Keys of skipped messages whose chain has been replaced, oldest
+    /// first.
+    #[serde(default)]
+    skipped: Vec<SkippedKey>,
     pending_pre_key: Option<PendingPreKey>,
     /// The initiator's base key, which names the session in repeated
     /// pre-key messages.
@@ -300,6 +313,7 @@ impl SessionState {
             sender_chain,
             previous_counter: 0,
             receiver_chains,
+            skipped: Vec::new(),
             pending_pre_key: Some(PendingPreKey {
                 pre_key_id: bundle.pre_key.as_ref().map(|(id, _)| *id),
                 signed_pre_key_id: bundle.signed_pre_key_id,
@@ -346,6 +360,7 @@ impl SessionState {
             },
             previous_counter: 0,
             receiver_chains: Vec::new(),
+            skipped: Vec::new(),
             pending_pre_key: None,
             base_key: message.base_key,
         })
@@ -454,8 +469,7 @@ impl SessionState {
         let authenticated = AuthenticatedMessage::decode(bytes)?;
         let message = OmemoMessage::decode(&authenticated.message)?;
         let mut next = self.clone();
-        let chain = next.receiver_chain(&message.dh_pub)?;
-        let keys = next.receiver_chains[chain].message_keys(message.n, Version::Two)?;
+        let keys = next.message_keys_for(&message.dh_pub, message.n, message.pn)?;
         let mac = hmac(&keys.mac, &[&next.associated_data, &authenticated.message]);
         if !constant_time_eq(&mac[..MAC_LENGTH_2], &authenticated.mac) {
             return Err(Error::BadMac);
@@ -476,8 +490,11 @@ impl SessionState {
         let message = SignalMessage::decode(proto::check_version(signed)?)?;
 
         let mut next = self.clone();
-        let chain = next.receiver_chain(&message.ratchet_key)?;
-        let keys = next.receiver_chains[chain].message_keys(message.counter, Version::Legacy)?;
+        let keys = next.message_keys_for(
+            &message.ratchet_key,
+            message.counter,
+            message.previous_counter,
+        )?;
         let mac = hmac(
             &keys.mac,
             &[
@@ -498,9 +515,51 @@ impl SessionState {
         Ok(plaintext)
     }
 
+    /// The message keys for a message on the chain of `ratchet_key` at
+    /// `counter`, whose sender had sent `previous_counter` messages on
+    /// the chain before it. Keys of messages skipped over are kept in
+    /// the session, not only in their chain, so a message that arrives
+    /// after its chain was replaced still decrypts.
+    fn message_keys_for(
+        &mut self,
+        ratchet_key: &PublicKey,
+        counter: u32,
+        previous_counter: u32,
+    ) -> Result<MessageKeys, Error> {
+        if let Some(i) = self
+            .skipped
+            .iter()
+            .position(|s| s.ratchet_key == *ratchet_key && s.keys.counter == counter)
+        {
+            return Ok(self.skipped.remove(i).keys);
+        }
+        let chain = self.receiver_chain(ratchet_key, previous_counter)?;
+        let keys = self.receiver_chains[chain].message_keys(counter, self.version)?;
+        // Whatever this skipped over outlives the chain.
+        let skipped = std::mem::take(&mut self.receiver_chains[chain].skipped);
+        for keys in skipped {
+            self.keep_skipped(*ratchet_key, keys);
+        }
+        Ok(keys)
+    }
+
+    fn keep_skipped(&mut self, ratchet_key: PublicKey, keys: MessageKeys) {
+        self.skipped.push(SkippedKey { ratchet_key, keys });
+        if self.skipped.len() > MAX_SKIPPED_KEYS {
+            let excess = self.skipped.len() - MAX_SKIPPED_KEYS;
+            self.skipped.drain(..excess);
+        }
+    }
+
     /// The index of the receiving chain for `ratchet_key`, stepping the
-    /// ratchet when the key is new.
-    fn receiver_chain(&mut self, ratchet_key: &PublicKey) -> Result<usize, Error> {
+    /// ratchet when the key is new. `previous_counter` says how many
+    /// messages the sender sent on the chain before this one, so the
+    /// keys of any of those not yet seen are kept before the chain goes.
+    fn receiver_chain(
+        &mut self,
+        ratchet_key: &PublicKey,
+        previous_counter: u32,
+    ) -> Result<usize, Error> {
         if let Some(i) = self
             .receiver_chains
             .iter()
@@ -509,6 +568,21 @@ impl SessionState {
             return Ok(i);
         }
         let version = self.version;
+        if let Some(previous) = self.receiver_chains.last_mut() {
+            let previous_key = previous.ratchet_key;
+            let mut kept: Vec<MessageKeys> = std::mem::take(&mut previous.skipped);
+            // A sender claiming an absurd previous counter must not make
+            // us derive keys without bound.
+            while previous.chain_key.index < previous_counter
+                && previous.chain_key.index + MAX_JUMP >= previous_counter
+            {
+                kept.push(previous.chain_key.message_keys(version));
+                previous.chain_key = previous.chain_key.next();
+            }
+            for keys in kept {
+                self.keep_skipped(previous_key, keys);
+            }
+        }
         let (root, receiving) = root_step(
             &self.root_key,
             &self.sender_ratchet.dh(ratchet_key)?,
@@ -523,7 +597,10 @@ impl SessionState {
             skipped: Vec::new(),
         });
         if self.receiver_chains.len() > MAX_RECEIVER_CHAINS {
-            self.receiver_chains.remove(0);
+            let evicted = self.receiver_chains.remove(0);
+            for keys in evicted.skipped {
+                self.keep_skipped(evicted.ratchet_key, keys);
+            }
         }
         // The number of messages in the previous sending chain, as the
         // Double Ratchet specifies; libsignal ignores it when receiving.
@@ -550,10 +627,6 @@ impl ReceiverChain {
         while self.chain_key.index < counter {
             self.skipped.push(self.chain_key.message_keys(version));
             self.chain_key = self.chain_key.next();
-        }
-        if self.skipped.len() > MAX_SKIPPED_KEYS {
-            let excess = self.skipped.len() - MAX_SKIPPED_KEYS;
-            self.skipped.drain(..excess);
         }
         let keys = self.chain_key.message_keys(version);
         self.chain_key = self.chain_key.next();
@@ -862,6 +935,32 @@ pub(crate) mod tests {
             assert_eq!(out.used_pre_key, Some(4));
             let late_inner = Initiation::parse(version, &late).unwrap().message;
             assert_eq!(b.decrypt(&late_inner).unwrap().0, b"late");
+        }
+    }
+
+    #[test]
+    fn a_message_delayed_past_many_ratchet_steps_still_decrypts() {
+        for version in Version::ALL {
+            let (alice, bob) = (Device::new(), Device::new());
+            let (mut a, mut b) = start(&alice, &bob, version);
+            let (reply, _) = b.current_mut().unwrap().encrypt(b"ack");
+            a.decrypt(&reply).unwrap();
+            // The first of these is held back while the conversation
+            // goes on without it, as an archive copy can be when live
+            // messages arrive first. Its key is skipped over, and its
+            // chain is replaced many times before it turns up.
+            let (withheld, _) = a.current_mut().unwrap().encrypt(b"withheld");
+            let (second, _) = a.current_mut().unwrap().encrypt(b"second");
+            assert_eq!(b.decrypt(&second).unwrap().0, b"second");
+            for round in 0..10 {
+                let text = format!("bob {round}");
+                let (m, _) = b.current_mut().unwrap().encrypt(text.as_bytes());
+                assert_eq!(a.decrypt(&m).unwrap().0, text.as_bytes());
+                let text = format!("alice {round}");
+                let (m, _) = a.current_mut().unwrap().encrypt(text.as_bytes());
+                assert_eq!(b.decrypt(&m).unwrap().0, text.as_bytes());
+            }
+            assert_eq!(b.decrypt(&withheld).unwrap().0, b"withheld");
         }
     }
 }
