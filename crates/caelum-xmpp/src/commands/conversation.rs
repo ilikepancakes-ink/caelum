@@ -130,6 +130,7 @@ impl Session {
         }
         self.show_kept(&jid);
         self.ask_archive(&jid).await?;
+        self.repair_undecryptable(&jid).await?;
         self.conversation_opened(&jid).await?;
         self.send_details(&jid);
         Ok(())

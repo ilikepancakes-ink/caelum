@@ -43,6 +43,7 @@ mod presence;
 mod preview;
 mod push;
 mod readers;
+mod repair;
 mod search;
 mod serial;
 mod sharing;
@@ -185,6 +186,19 @@ struct MamQuery {
     conversation: BareJid,
     /// The archive the results must come from.
     archive: BareJid,
+    /// A repair sweep over unreadable messages (see `repair`), rather
+    /// than history paging.
+    repair: Option<repair::RepairQuery>,
+}
+
+impl MamQuery {
+    fn repair(conversation: BareJid, repair: repair::RepairQuery) -> Self {
+        Self {
+            archive: conversation.clone(),
+            conversation,
+            repair: Some(repair),
+        }
+    }
 }
 
 /// An HTTP File Upload (XEP-0363) service.
@@ -317,6 +331,8 @@ struct Session {
     timelines: Timelines,
     /// What is kept of them on this device.
     messages: messages::MessageStore,
+    /// Repair sweeps already tried for unreadable messages.
+    repair: repair::RepairAttempts,
     /// Conversations read while offline, for others to be told.
     read_offline: HashSet<BareJid>,
     http: reqwest::Client,
@@ -470,6 +486,7 @@ impl Session {
             pending: HashMap::new(),
             timelines: Timelines::default(),
             messages: Default::default(),
+            repair: Default::default(),
             read_offline: HashSet::new(),
             http: media::client(),
             upload: None,
@@ -1135,6 +1152,11 @@ impl Session {
         let group = parsed.group;
         self.load_messages(&conversation);
         self.index_change(&parsed);
+        // A placeholder repaired by this copy: its preview is stale.
+        let was_undecryptable = self
+            .timelines
+            .get(&conversation, &parsed.message.id)
+            .is_some_and(|m| m.kind == caelum_core::MessageKind::Undecryptable);
         let messages = self.timelines.apply(parsed);
         self.index_messages(&conversation, &messages);
         self.fetch_waiting_media();
@@ -1144,7 +1166,10 @@ impl Session {
                 self.uploads.remove(&message.id);
             }
             let call = matches!(message.kind, caelum_core::MessageKind::Call(_));
-            if (deleted || message.edited || call)
+            if (deleted
+                || message.edited
+                || call
+                || was_undecryptable && message.kind != caelum_core::MessageKind::Undecryptable)
                 && self.latest.get(&conversation) == Some(&message.id)
             {
                 self.touch_conversation(&conversation, group, message, false, false);
@@ -2891,12 +2916,23 @@ impl Session {
 
     /// Requests the page of archived messages before the oldest one seen.
     async fn query_archive(&mut self, conversation: BareJid) -> Result<()> {
-        let group = self.rooms.contains_key(&conversation);
         let history = self.history.entry(conversation.clone()).or_default();
         history.in_flight = true;
         history.pages += 1;
         let before = history.oldest.clone().unwrap_or_default();
+        let query = MamQuery {
+            archive: conversation.clone(),
+            conversation,
+            repair: None,
+        };
+        self.send_mam_query(query, before).await
+    }
 
+    /// Sends one archive query for the page before `before` (empty for
+    /// the newest page).
+    async fn send_mam_query(&mut self, mut query: MamQuery, before: String) -> Result<()> {
+        let conversation = query.conversation.clone();
+        let group = self.rooms.contains_key(&conversation);
         let query_id = self.next_id("q");
         let iq_id = self.next_id("mam");
         let fields = if group {
@@ -2907,7 +2943,7 @@ impl Session {
                 &self.address(&conversation).to_string(),
             )]
         };
-        let query = mam::Query {
+        let mam_query = mam::Query {
             queryid: Some(mam::QueryId(query_id.clone())),
             node: None,
             form: Some(DataForm::new(DataFormType::Submit, ns::MAM, fields)),
@@ -2919,22 +2955,16 @@ impl Session {
             }),
             flip_page: false,
         };
-        let archive = if group {
+        query.archive = if group {
             conversation.clone()
         } else {
             self.own.clone()
         };
-        let mut iq = Iq::from_set(iq_id.clone(), query);
+        let mut iq = Iq::from_set(iq_id.clone(), mam_query);
         if group {
             iq = iq.with_to(Jid::from(conversation.clone()));
         }
-        self.mam_queries.insert(
-            query_id.clone(),
-            MamQuery {
-                conversation,
-                archive,
-            },
-        );
+        self.mam_queries.insert(query_id.clone(), query);
         self.mam_iqs.insert(iq_id, query_id);
         self.send(iq.into()).await
     }
@@ -2956,6 +2986,19 @@ impl Session {
             return Ok(());
         }
         let fin = payload.and_then(|p| mam::Fin::try_from(p).ok());
+        if query.repair.is_some() {
+            // A repair sweep pages on its own; history paging state is
+            // not its to move.
+            let (first, complete) = match fin {
+                Some(fin) => (
+                    fin.set.first.map(|first| first.item),
+                    fin.complete || fin.set.count == Some(0),
+                ),
+                None => (None, true),
+            };
+            self.repair_answered(query, first, complete).await?;
+            return Ok(());
+        }
         let history = self.history.entry(query.conversation.clone()).or_default();
         history.in_flight = false;
         match fin {

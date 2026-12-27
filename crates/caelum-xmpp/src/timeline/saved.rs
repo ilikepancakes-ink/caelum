@@ -86,13 +86,12 @@ struct SavedReaction {
 }
 
 impl SavedRecord {
-    /// `None` for a message that could not be decrypted: when it comes again,
-    /// it may be.
+    /// Every message is kept, one that could not be decrypted too: its
+    /// placeholder stays where it belongs, and keeping its ids is what
+    /// lets a later run ask the archive for it again and repair it once
+    /// decryption works.
     pub(super) fn of(record: &Record) -> Option<Self> {
         let message = &record.message;
-        if message.kind == MessageKind::Undecryptable {
-            return None;
-        }
         Some(Self {
             id: message.id.clone(),
             sender: message.sender_id.clone(),
@@ -492,12 +491,20 @@ mod tests {
     }
 
     #[test]
-    fn what_could_not_be_read_is_not_kept() {
+    fn what_could_not_be_read_is_kept_for_repair() {
         let mut t = Timelines::default();
         let mut unread = parsed("a", BO, 1, Action::New);
         unread.message.kind = MessageKind::Undecryptable;
+        unread.archive_id = Some("arch-a".into());
         t.apply(unread);
-        assert!(t.saved(&bo()).is_empty());
-        assert!(t.take_changed(&bo()).is_empty());
+        assert_eq!(t.saved(&bo()).len(), 1);
+        assert_eq!(t.take_changed(&bo()).len(), 1);
+        // It comes back as a placeholder a repair sweep can find.
+        let mut next = next_run(&t);
+        assert_eq!(next.undecryptable(&bo()), [("a".to_owned(), 1)]);
+        // And a copy that can be read repairs it in place.
+        let shown = next.apply(parsed("a", BO, 1, Action::New));
+        assert_eq!(shown[0].kind, MessageKind::Text);
+        assert!(next.undecryptable(&bo()).is_empty());
     }
 }

@@ -418,23 +418,26 @@ impl Session {
         }
         self.publish_waiting(conversation).await?;
         self.page_finished(conversation).await?;
-        let Some(history) = self.history.get(conversation) else {
-            return Ok(());
-        };
-        let pages = history.pages;
-        if history.complete || history.in_flight || !self.reachable(conversation) {
-            return Ok(());
+        if let Some(history) = self.history.get(conversation) {
+            let pages = history.pages;
+            let newest = self
+                .messages
+                .files
+                .get(conversation)
+                .and_then(|kept| kept.newest);
+            let gap = newest.is_some_and(|newest| reached.is_none_or(|reached| reached > newest));
+            if !history.complete
+                && !history.in_flight
+                && self.reachable(conversation)
+                && gap
+                && pages < GAP_PAGES
+            {
+                self.query_archive(conversation.clone()).await?;
+            }
         }
-        let newest = self
-            .messages
-            .files
-            .get(conversation)
-            .and_then(|kept| kept.newest);
-        let gap = newest.is_some_and(|newest| reached.is_none_or(|reached| reached > newest));
-        if gap && pages < GAP_PAGES {
-            self.query_archive(conversation.clone()).await?;
-        }
-        Ok(())
+        // Placeholders this page brought, or older ones it passed, get
+        // their repair sweep without waiting for the next open.
+        self.repair_undecryptable(conversation).await
     }
 
     /// Goes on where the conversations that opened without a connection
@@ -444,6 +447,7 @@ impl Session {
         for conversation in open {
             if self.reachable(&conversation) {
                 self.ask_archive(&conversation).await?;
+                self.repair_undecryptable(&conversation).await?;
                 self.conversation_opened(&conversation).await?;
             }
         }

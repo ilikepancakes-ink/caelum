@@ -359,6 +359,25 @@ impl Timelines {
         Some(&self.record(conversation, id)?.message)
     }
 
+    /// The messages of `conversation` that could not be decrypted, as
+    /// (id, when sent), oldest first: what a repair sweep asks the
+    /// archive for again.
+    pub fn undecryptable(&self, conversation: &BareJid) -> Vec<(String, i64)> {
+        let mut out: Vec<(String, i64)> = self
+            .conversations
+            .get(conversation)
+            .map(|c| {
+                c.records
+                    .values()
+                    .filter(|r| r.message.kind == MessageKind::Undecryptable)
+                    .map(|r| (r.message.id.clone(), r.message.timestamp_ms))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|(_, at)| *at);
+        out
+    }
+
     /// The id other clients know a message by: the room's stanza id in
     /// group chats, the stanza `id` otherwise. `None` while a group chat
     /// message waits for the room to assign one.
@@ -542,7 +561,7 @@ impl Record {
 }
 
 impl Conversation {
-    fn add(&mut self, parsed: Parsed) -> Vec<Message> {
+    fn add(&mut self, mut parsed: Parsed) -> Vec<Message> {
         let ids: Vec<String> = [
             Some(parsed.message.id.clone()),
             parsed.stanza_id.clone(),
@@ -572,10 +591,38 @@ impl Conversation {
                 record.media = record.media.take().or(parsed.media);
                 record.file = record.file.take().or(parsed.file);
                 if record.more.is_empty() {
-                    record.more = parsed.more;
-                    record.message.more_files = parsed.message.more_files;
+                    record.more = std::mem::take(&mut parsed.more);
+                    record.message.more_files = std::mem::take(&mut parsed.message.more_files);
                 }
                 record.pack = record.pack.take().or(parsed.pack);
+            }
+            // A copy that can be read repairs one that could not: the
+            // archive stanza is asked for again once decryption works,
+            // and its text, file and kind take the placeholder's place.
+            // The reverse never happens, so a copy that still cannot be
+            // read does not blank a message already read. Corrections
+            // and reactions are kept either way.
+            if record.message.kind == MessageKind::Undecryptable
+                && !matches!(
+                    parsed.message.kind,
+                    MessageKind::Undecryptable | MessageKind::Redacted
+                )
+                && record.corrected_at == i64::MIN
+            {
+                record.message.body = parsed.message.body;
+                record.message.kind = parsed.message.kind;
+                record.message.formatted = parsed.message.formatted;
+                record.message.attachment = parsed.message.attachment;
+                if !parsed.message.more_files.is_empty() {
+                    record.message.more_files = parsed.message.more_files;
+                }
+                record.message.encrypted = parsed.message.encrypted;
+                record.message.edited = parsed.message.edited;
+                if record.message.sender_name.is_empty() {
+                    record.message.sender_name = parsed.message.sender_name;
+                }
+                record.reply = record.reply.take().or(parsed.reply);
+                record.thread = record.thread.take().or(parsed.thread);
             }
             if matches!(
                 record.message.state,
@@ -1110,6 +1157,57 @@ mod tests {
         let out = t.apply(parsed("m1", FRIEND, "oops", 1, Action::New));
         assert_eq!(out[0].kind, MessageKind::Redacted);
         assert_eq!(out[0].body, "Message deleted");
+    }
+
+    #[test]
+    fn a_readable_copy_repairs_an_undecryptable_one() {
+        let mut t = Timelines::default();
+        let mut unread = parsed(
+            "m1",
+            FRIEND,
+            "Could not decrypt this message: x",
+            1,
+            Action::New,
+        );
+        unread.message.kind = MessageKind::Undecryptable;
+        unread.message.encrypted = true;
+        t.apply(unread);
+        // A reaction lands on the placeholder meanwhile.
+        t.apply(parsed(
+            "r1",
+            ME,
+            "",
+            2,
+            Action::Reactions {
+                target: "m1".into(),
+                keys: vec!["👍".into()],
+            },
+        ));
+        // The archive copy, now readable, takes its place.
+        let mut readable = parsed("m1", FRIEND, "the photo", 1, Action::New);
+        readable.message.encrypted = true;
+        readable.message.attachment = Some(caelum_core::Attachment {
+            kind: caelum_core::AttachmentKind::Image,
+            name: "cat.jpg".into(),
+            ..Default::default()
+        });
+        let out = t.apply(readable);
+        assert_eq!(out[0].body, "the photo");
+        assert_eq!(out[0].kind, MessageKind::Text);
+        assert!(out[0].attachment.is_some());
+        assert_eq!(out[0].reactions.len(), 1);
+        assert!(t.undecryptable(&room()).is_empty());
+        // A copy that still cannot be read never blanks it again.
+        let mut unread = parsed(
+            "m1",
+            FRIEND,
+            "Could not decrypt this message: x",
+            1,
+            Action::New,
+        );
+        unread.message.kind = MessageKind::Undecryptable;
+        let out = t.apply(unread);
+        assert_eq!(out[0].body, "the photo");
     }
 
     #[test]
